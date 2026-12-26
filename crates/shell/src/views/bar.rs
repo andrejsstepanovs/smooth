@@ -290,10 +290,6 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     f.icon(g::MIC, 13.0, c.warn);
                     f.gap(7.0);
                 }
-                if !st.in_use.camera.is_empty() {
-                    f.icon(g::CAMERA, 13.0, c.good);
-                    f.gap(7.0);
-                }
                 f.icon(net_glyph(st), 15.0, if st.net.online { c.text } else { c.dim });
                 f.gap(8.0);
                 f.icon(volume_glyph(st), 15.0, if st.sound.muted { c.dim } else { c.text });
@@ -550,11 +546,9 @@ fn pill(f: &mut Flow, st: &State) {
     let c = f.c;
     match st.pill() {
         Pill::Idle => {
-            f.gap(18.0);
+            f.gap(14.0);
             f.add(8.0, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent));
-            f.gap(9.0);
-            f.text(&greeting(st), 13.5, 600, c.text);
-            f.gap(20.0);
+            f.gap(14.0);
         }
         Pill::Agents => {
             let list = st.busy_agents();

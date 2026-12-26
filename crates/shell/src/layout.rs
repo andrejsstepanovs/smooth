@@ -38,14 +38,18 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
         i.w = bar::size(st, sh, *ctx, Island::Apps).0;
     }
-    let mut placed = row(&items, ctx.w, GAP);
+    let mut placed = spread(&items, ctx.w, GAP).unwrap_or_else(|| row(&items, ctx.w, GAP));
     if let Some((i, s)) = grown {
         // A panel stays over its island, and one from the side opens away from the pill.
         let at = order.iter().position(|o| *o == i).unwrap_or(mid);
-        let hold = match at.cmp(&mid) {
-            Ordering::Less => 1.0,
-            Ordering::Equal => 0.5,
-            Ordering::Greater => 0.0,
+        let hold = if i == Island::Apps {
+            0.5
+        } else {
+            match at.cmp(&mid) {
+                Ordering::Less => 1.0,
+                Ordering::Equal => 0.5,
+                Ordering::Greater => 0.0,
+            }
         };
         placed = grow(&placed, i, s.0, hold, ctx.w, GAP, MARGIN);
     }
@@ -62,6 +66,31 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         (p.kind, rect(p.x, if bottom { line + rest / 2.0 - h } else { line - rest / 2.0 }, p.w, h))
     };
     placed.into_iter().map(place).collect()
+}
+
+/// Three floating groups: everything before apps hugs the left edge, apps sit alone in the
+/// middle, and everything after apps hugs the right edge. Falls back to a plain row when there
+/// is no room to spread them.
+fn spread(items: &[Item<Island>], width: f32, gap: f32) -> Option<Vec<Placed<Island>>> {
+    let apps = items.iter().position(|i| i.kind == Island::Apps)?;
+    let (left, center, right) = (&items[..apps], &items[apps..=apps], &items[apps + 1..]);
+    let span = |part: &[Item<Island>]| part.iter().map(|i| i.w + gap).sum::<f32>() - if part.is_empty() { 0.0 } else { gap };
+    let (lw, cw, rw) = (span(left), span(center), span(right));
+    let (lx, rx) = (MARGIN, width - MARGIN - rw);
+    let (lo, hi) = (lx + lw + if left.is_empty() { 0.0 } else { gap }, rx - cw - if right.is_empty() { 0.0 } else { gap });
+    if lo > hi {
+        return None;
+    }
+    let cx = ((width - cw) / 2.0).round().clamp(lo, hi);
+    let mut out = Vec::with_capacity(items.len());
+    for (part, start) in [(left, lx), (center, cx), (right, rx)] {
+        let mut x = start;
+        for i in part {
+            out.push(Placed { kind: i.kind, x, w: i.w });
+            x += i.w + gap;
+        }
+    }
+    Some(out)
 }
 
 /// Keep the whole row clear, even when a notification makes the pill taller.

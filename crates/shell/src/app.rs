@@ -1474,8 +1474,8 @@ impl App {
         });
         let island = match &what {
             What::Widget(i) => *i,
-            What::Weather | What::Quick(_) => Island::Status,
-            What::Start if self.st.cfg.bar.floating_panels => Island::Apps,
+            What::Weather | What::Quick(_) | What::Home => Island::Status,
+            What::Start => Island::Apps,
             What::Windows(_) => Island::Apps,
             _ => Island::Pill,
         };
@@ -1543,6 +1543,10 @@ impl App {
             What::Home => {
                 self.st.day = self.st.today();
                 self.st.now = util::local_now();
+                // Notifications the user has not dealt with are the reason to look.
+                if self.st.unread() > 0 {
+                    self.st.tab = Tab::Notes;
+                }
             }
             What::Quick(q) => {
                 self.st.mode = power::mode();
@@ -1641,8 +1645,16 @@ impl App {
     fn notes(&mut self, e: notify::Event) {
         match e {
             notify::Event::Denied => self.st.notes_denied = true,
-            notify::Event::All(v, new) => {
+            notify::Event::All(mut v, new) => {
                 self.st.notes_denied = false;
+                // Keep what was already shown even if Windows drops it from its own list after
+                // the banner goes away. It stays here until dismissed in Smooth.
+                for old in self.st.notes.drain(..) {
+                    if !v.iter().any(|n| n.id == old.id) {
+                        v.push(old);
+                    }
+                }
+                v.sort_by_key(|n| std::cmp::Reverse(n.at));
                 self.st.notes = v;
                 // Pictures of people go when their messages do.
                 let notes = &self.st.notes;
