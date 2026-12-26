@@ -83,6 +83,8 @@ pub enum Tick {
     TrayClick,
     /// Give a tray app time to take focus or finish exiting.
     TrayMenu,
+    /// Poll the speech engine while it is doing something.
+    Speech,
 }
 
 struct TrayMenu {
@@ -219,6 +221,8 @@ pub struct App {
     memory: Memory,
     /// The pins the order of the apps was made for.
     pins_were: Vec<String>,
+    /// Speech capture, transcription, history and timing.
+    pub stt_engine: smooth_stt::Engine,
     quit: bool,
 }
 
@@ -229,11 +233,24 @@ pub fn file(name: &str) -> PathBuf {
 impl App {
     pub fn new(run: Run) -> Result<App> {
         let _ = std::fs::create_dir_all(util::data_dir());
-        let cfg = Config::load(&file("config.toml"));
+        let mut cfg = Config::load(&file("config.toml"));
+        // First run after speech-to-text is added: bring the stt CLI's environment into the
+        // editable configuration once, and put the microphone on the bar. Later edits win.
+        let raw_cfg = std::fs::read_to_string(file("config.toml")).unwrap_or_default();
+        if !raw_cfg.contains("[stt]") {
+            cfg.stt.import_env();
+            if !cfg.bar.order.contains(&Island::Speech) {
+                let at = cfg.bar.order.iter().position(|i| *i == Island::Apps).unwrap_or(cfg.bar.order.len());
+                cfg.bar.order.insert(at, Island::Speech);
+            }
+            cfg.repair();
+            let _ = cfg.save(&file("config.toml"));
+        }
         let look = util::system_look();
         win::register()?;
         let host = win::host()?;
         let (link, rx) = Link::new(host);
+        let stt_engine = smooth_stt::Engine::start(cfg.stt.clone(), host, link.post(Msg::Speech));
         let gfx = Gfx::new()?;
         gfx.shared.set_family(&cfg.look.font);
         let mut st = State::new(cfg, look);
@@ -243,6 +260,7 @@ impl App {
         st.stash = store::load(&file("stash.json"));
         st.screen = store::load(&file("screen.json"));
         st.battery = power::battery();
+        st.stt_windows_default = smooth_stt::recorder::windows_default_device().unwrap_or_default();
         st.claude_ready = crate::install::claude_ready();
         st.autostart = crate::install::autostart();
         let to = Services {
@@ -309,8 +327,10 @@ impl App {
             apps_again: vec![],
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
+            stt_engine,
             quit: false,
         };
+        a.st.stt = a.stt_engine.status();
         a.tidy();
         a.look();
         a.windows();
@@ -661,6 +681,49 @@ impl App {
             }
             Tick::TrayClick => self.tray_click = None,
             Tick::TrayMenu => self.tray_foreground(true),
+            Tick::Speech => self.stt_poll(),
+        }
+    }
+
+    /// Read the engine's latest snapshot. While it is starting, recording or transcribing this
+    /// runs every few dozen milliseconds so the timer, meter and progress bar move smoothly.
+    fn stt_poll(&mut self) {
+        let before = self.st.stt.phase;
+        let now = self.stt_engine.status();
+        if now != self.st.stt {
+            self.st.stt = now;
+            self.dirty |= topic::STT;
+        }
+        if self.st.stt.phase.busy() {
+            self.after(Tick::Speech, 40);
+        } else if before.busy() && self.st.stt.phase == smooth_stt::Phase::Result {
+            self.stt_after_result();
+        } else {
+            // A connection test is still on its way to the proxy.
+            let showing = matches!(self.shown.panel.as_ref().map(|p| &p.what), Some(What::Speech(SpeechView::Full)) | Some(What::Settings(Page::Speech)));
+            if showing && !self.st.stt.health_checked && !self.st.cfg.stt.proxy_url.trim().is_empty() && !self.st.cfg.stt.api_key.trim().is_empty() {
+                self.after(Tick::Speech, 450);
+            }
+        }
+    }
+
+    /// A transcription has just finished (success, empty or failure). Refresh whichever list is
+    /// on screen; a new timing point also invalidates the chart.
+    pub fn stt_after_result(&mut self) {
+        self.st.stt_chart = None;
+        match self.shown.panel.as_ref().map(|p| &p.what) {
+            Some(What::Speech(SpeechView::Full)) => match self.st.stt_tab {
+                SttTab::History => self.stt_engine.history(false),
+                SttTab::Failed => self.stt_engine.history(true),
+                SttTab::Timing => self.stt_engine.chart(&self.st.stt.model),
+                SttTab::Options => {}
+            },
+            Some(What::Speech(SpeechView::Mini)) => {
+                if self.st.stt_tab == SttTab::History {
+                    self.stt_engine.history(false);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1063,7 +1126,36 @@ impl App {
                 c.bar.icons.insert(id.clone(), path.clone());
             }),
             Msg::Picked(p) => self.picked(p),
+            Msg::Speech(e) => self.stt_event(e),
         }
+    }
+
+    fn stt_event(&mut self, e: smooth_stt::Event) {
+        match e {
+            smooth_stt::Event::History { failed, entries } => {
+                if failed {
+                    self.st.stt_failed = entries;
+                } else {
+                    self.st.stt_history = entries;
+                }
+                if let Some(id) = self.st.stt_selected {
+                    let list = if self.st.stt_selected_failed { &self.st.stt_failed } else { &self.st.stt_history };
+                    if !list.iter().any(|x| x.id == id) && self.st.stt_editor.is_none() {
+                        self.st.stt_selected = None;
+                    }
+                }
+            }
+            smooth_stt::Event::Devices { devices, error } => {
+                self.st.stt_devices = devices;
+                self.st.stt_devices_error = error;
+                self.st.stt_windows_default = smooth_stt::recorder::windows_default_device().unwrap_or_default();
+            }
+            smooth_stt::Event::Chart { model, points, fit } => {
+                self.st.stt_chart = Some((model, points, fit));
+            }
+            smooth_stt::Event::Notice(n) => self.st.stt_notice = n,
+        }
+        self.dirty |= topic::STT;
     }
 
     // The desktop around.
@@ -1474,6 +1566,7 @@ impl App {
         });
         let island = match &what {
             What::Widget(i) => *i,
+            What::Speech(_) => Island::Speech,
             What::Weather | What::Quick(_) | What::Home => Island::Status,
             What::Start => Island::Apps,
             What::Windows(_) => Island::Apps,
@@ -1563,6 +1656,17 @@ impl App {
                     _ => {}
                 }
             }
+            What::Speech(SpeechView::Full) => {
+                self.st.stt_tab = SttTab::History;
+                self.st.stt_selected = None;
+                self.st.stt_notice.clear();
+                self.st.stt_editor = None;
+                self.stt_engine.history(false);
+                self.stt_engine.devices();
+            }
+            What::Speech(SpeechView::Mini) => {
+                self.st.stt_notice.clear();
+            }
             What::Update if self.st.update.release.is_none() => self.look_for_update(),
             What::Widget(Island::Wallpaper) => jobs::wallpapers(&self.link),
             What::Widget(Island::Ai) => self.after(Tick::Limits, 0),
@@ -1576,8 +1680,23 @@ impl App {
             }
             What::Settings(_) => {
                 let c = &self.st.cfg;
-                for (f, t) in [(Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github)] {
+                for (f, t) in [
+                    (Field::Name, &c.general.name),
+                    (Field::Font, &c.look.font),
+                    (Field::Github, &c.feeds.github),
+                    (Field::SttProxy, &c.stt.proxy_url),
+                    (Field::SttKey, &c.stt.api_key),
+                    (Field::SttModel, &c.stt.model),
+                    (Field::SttDevice, &c.stt.device),
+                    (Field::SttFfmpeg, &c.stt.ffmpeg),
+                    (Field::SttDb, &c.stt.db_path),
+                ] {
                     self.st.drafts.insert(f, TextBox::new(t));
+                }
+                let fallback = c.stt.fallback_devices.join(", ");
+                self.st.drafts.insert(Field::SttFallback, TextBox::new(&fallback));
+                if !self.st.cfg.stt.ffmpeg.is_empty() {
+                    self.stt_engine.devices();
                 }
                 self.st.autostart = crate::install::autostart();
                 self.st.claude_ready = crate::install::claude_ready();
@@ -2001,6 +2120,11 @@ impl App {
         if was.bar.icons != now.bar.icons || was.bar.magnify != now.bar.magnify || was.bar.icon_size != now.bar.icon_size {
             self.after(Tick::Restyle, 0);
         }
+        if was.stt != now.stt {
+            self.stt_engine.configure(now.stt.clone());
+            self.st.stt_chart = None;
+            self.dirty |= topic::STT;
+        }
         self.dirty = topic::ALL;
     }
 
@@ -2034,6 +2158,7 @@ impl App {
         self.quit = true;
     }
     fn leave(&mut self) {
+        self.stt_engine.cancel();
         self.screen_time();
         self.save();
         audio::stop_listening();

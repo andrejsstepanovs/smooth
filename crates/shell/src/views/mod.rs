@@ -5,6 +5,7 @@ pub mod home;
 pub mod menu;
 pub mod quick;
 pub mod settings;
+pub mod speech;
 pub mod start;
 pub mod switcher;
 pub mod update;
@@ -42,6 +43,7 @@ pub mod topic {
     pub const VIEW: u32 = 1 << 22;
     pub const UPDATE: u32 = 1 << 23;
     pub const PLAYERS: u32 = 1 << 24;
+    pub const STT: u32 = 1 << 25;
     pub const ALL: u32 = u32::MAX;
 }
 
@@ -65,6 +67,8 @@ pub fn title(st: &State, w: &What) -> String {
         What::Menu(Menu::Uninstall(id)) => menu::question(st, id),
         What::Menu(_) => tr("Menu").into(),
         What::Tip(t) => t.clone(),
+        What::Speech(SpeechView::Mini) => tr("Speech to text - recording").into(),
+        What::Speech(SpeechView::Full) => tr("Speech to text").into(),
         What::Island(i) | What::Widget(i) => settings::island_name(*i).into(),
     }
 }
@@ -83,7 +87,9 @@ pub fn topics(w: &What) -> u32 {
         What::Island(I::Github) | What::Widget(I::Github) => GITHUB,
         What::Island(I::ScreenTime) | What::Widget(I::ScreenTime) => SCREEN | ICONS | VIEW,
         What::Island(I::Wallpaper) | What::Widget(I::Wallpaper) => WALL | ICONS,
+        What::Island(I::Speech) | What::Widget(I::Speech) => STT | VIEW,
         What::Widget(_) => VIEW,
+        What::Speech(_) => STT | VIEW | EDIT | CLOCK,
         What::Home => MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | LISTS | EDIT | VIEW | UPDATE,
         What::Start => SEARCH | ICONS | APPS | EDIT | VIEW,
         What::Code => PILL | VIEW,
@@ -97,7 +103,7 @@ pub fn topics(w: &What) -> u32 {
         What::Carried(_) => APPS | ICONS,
         What::Menu(_) => VIEW,
         What::Tip(_) => 0,
-        What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE,
+        What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE | STT,
     }
 }
 
@@ -148,6 +154,13 @@ pub fn key(st: &State, w: &What) -> Key {
         What::Start => (format!("start{}", st.draft(Field::Search).is_empty()), String::new()),
         What::Update => (format!("update{:?}", std::mem::discriminant(&st.update.stage)), String::new()),
         What::Settings(p) => ("settings".into(), format!("{p:?}")),
+        // The small recorder changes in place. Cross-fading whole phases made the old and new
+        // labels overlap for a moment while the timer and meter are supposed to be live.
+        What::Speech(SpeechView::Mini) => ("speech-mini".into(), String::new()),
+        What::Speech(SpeechView::Full) => (
+            "speech-full".into(),
+            format!("{:?}|{:?}|{}|{}", st.stt_tab, st.stt_selected, st.stt_editor.is_some(), st.stt_notice.is_empty()),
+        ),
         w => (format!("{w:?}"), String::new()),
     };
     Key { shell, content }
@@ -166,6 +179,10 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Switcher => switcher::size(st, ctx),
         What::Quick(q) => quick::size(st, ctx, *q),
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::size(st, ctx, w),
+        What::Speech(v) => {
+            let (w, h) = speech::size(*v);
+            (w.min(ctx.w - 24.0), h.min(ctx.h - 24.0))
+        }
         What::Carried(_) => widgets::PREVIEW,
         What::Menu(m) => menu::size(st, sh, ctx, m),
         What::Tip(t) => (sh.measure(t, 12.5, 400, None).0.min(420.0).ceil() + 22.0 + if swatch(t).is_some() { 22.0 } else { 0.0 }, 30.0),
@@ -207,6 +224,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Switcher => switcher::draw(ui),
         What::Quick(q) => quick::draw(ui, *q),
         What::Widget(_) | What::Weather | What::Windows(_) | What::Carried(_) => widgets::draw(ui, w),
+        What::Speech(v) => speech::draw(ui, *v),
         What::Menu(m) => menu::draw(ui, m),
         What::Tip(t) => {
             let mut a = ui.p.area();
@@ -230,6 +248,7 @@ pub fn body(ui: &mut Ui, w: &What) {
         What::Quick(q) => quick::body(ui, *q),
         What::Settings(p) => settings::body(ui, *p),
         What::Update => update::body(ui),
+        What::Speech(SpeechView::Full) => speech::body(ui),
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::body(ui, w),
         _ => {}
     }

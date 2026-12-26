@@ -5,7 +5,7 @@ use crate::overlay::{grows_from, panel_owner, Slot};
 use crate::state::*;
 use crate::surface::{Poke, STEP};
 use crate::views::topic;
-use smooth_core::edit::TextBox;
+use smooth_core::edit::{TextArea, TextBox};
 use smooth_core::i18n::tr;
 use smooth_core::removal::Remove;
 use smooth_core::stash::StashKind;
@@ -30,8 +30,104 @@ impl App {
         if at.slot == Slot::Menu {
             self.close_menu();
         }
+        // Clicking any other control while a speech option field has the caret saves that field
+        // first, so no edit is lost by pressing a button or switching tabs.
+        if matches!(
+            self.st.field,
+            Some(Field::SttProxy | Field::SttKey | Field::SttModel | Field::SttDevice | Field::SttFallback | Field::SttFfmpeg | Field::SttDb)
+        ) && !matches!(a, Act::Field(_) | Act::Submit(_) | Act::Slide(_))
+        {
+            self.commit_field();
+            self.set_field(None);
+        }
         match a {
             Act::None | Act::Slide(_) => {}
+            Act::Mic => self.speech_mic(at),
+            Act::SpeechTab(t) => self.speech_tab(t),
+            Act::SpeechSelect(id, failed) => {
+                self.st.stt_selected = id;
+                self.st.stt_selected_failed = failed;
+                self.st.stt_editor = None;
+                self.st.stt_edit_id = 0;
+                self.st.stt_notice.clear();
+                self.dirty |= topic::STT;
+            }
+            Act::SpeechCopy(text) => {
+                self.st.stt_notice = if self.copy(&text) { tr("Copied to clipboard").into() } else { tr("Could not copy to the clipboard").into() };
+                self.dirty |= topic::STT;
+            }
+            Act::SpeechEdit(id) => self.speech_edit(id),
+            Act::SpeechSaveEdit => self.speech_save_edit(),
+            Act::SpeechCancelEdit => {
+                self.st.stt_editor = None;
+                self.st.stt_edit_id = 0;
+                self.st.stt_notice.clear();
+                self.dirty |= topic::STT;
+            }
+            Act::SpeechRetry(id) => {
+                self.st.stt_notice.clear();
+                self.st.stt_editor = None;
+                self.stt_engine.retry(id);
+                self.open(What::Speech(SpeechView::Mini), Some(at.monitor), None);
+                self.after(Tick::Speech, 20);
+            }
+            Act::SpeechDelete(id) => self.speech_delete(id),
+            Act::SpeechClearFailed => {
+                self.stt_engine.clear_failed();
+                self.st.stt_selected = None;
+                self.st.stt_editor = None;
+                self.stt_engine.history(true);
+                self.st.stt_notice.clear();
+                self.dirty |= topic::STT;
+            }
+            Act::SpeechDevices => {
+                self.st.stt_devices_error.clear();
+                self.stt_engine.devices();
+                self.dirty |= topic::STT;
+            }
+            Act::SpeechPickDevice(name) => {
+                self.st.drafts.insert(Field::SttDevice, TextBox::new(&name));
+                self.set_field(None);
+                self.set(|c| {
+                    c.stt.device = name;
+                    c.stt.use_windows_default = false;
+                });
+                self.st.stt_notice = tr("Preferred microphone saved; Windows default microphone turned off").into();
+                self.dirty |= topic::STT;
+            }
+            Act::SpeechHealth => {
+                self.stt_engine.check_health();
+                self.after(Tick::Speech, 350);
+            }
+            Act::SpeechOpenFull => {
+                self.st.stt_editor = None;
+                self.open(What::Speech(SpeechView::Full), Some(at.monitor), None);
+            }
+            Act::SpeechPause => {
+                self.stt_engine.pause();
+                self.after(Tick::Speech, 30);
+            }
+            Act::SpeechStop => {
+                self.stt_engine.stop();
+                self.after(Tick::Speech, 30);
+            }
+            Act::SpeechCancel => {
+                self.stt_engine.cancel();
+                self.after(Tick::Speech, 30);
+                if matches!(self.panel(), Some(What::Speech(SpeechView::Mini))) {
+                    self.close(false);
+                }
+            }
+            Act::SpeechSaveOptions => {
+                self.commit_field();
+                self.set_field(None);
+                self.stt_engine.configure(self.st.cfg.stt.clone());
+                self.stt_engine.check_health();
+                self.stt_engine.devices();
+                self.st.stt_notice = tr("Options saved").into();
+                self.after(Tick::Speech, 50);
+                self.dirty |= topic::STT;
+            }
             Act::Open(What::Menu(m)) => {
                 // A menu of the bar has nothing to do with the panel that is open next to it.
                 if matches!(at.slot, Slot::Bar(i) if self.panel().is_some_and(|p| grows_from(&self.st, p) != Some(i))) {
@@ -483,6 +579,119 @@ impl App {
             tray::click(&t, c, x, y);
         }
     }
+    /// Left click on the microphone island. Idle starts recording and opens the small live panel;
+    /// recording stops and shows the progress bar in that same panel; a running transcription or
+    /// finished result just brings the small panel back. Right click opens the full panel separately.
+    fn speech_mic(&mut self, at: At) {
+        use smooth_stt::Phase;
+        let phase = self.stt_engine.status().phase;
+        match phase {
+            Phase::Starting | Phase::Recording => {
+                self.stt_engine.stop();
+            }
+            Phase::Stopping | Phase::Transcribing => {}
+            _ => {
+                self.st.stt_notice.clear();
+                self.st.stt_editor = None;
+                let model = self.st.cfg.stt.model.clone();
+                // Empty device lets the engine follow the Windows default microphone (or the
+                // configured manual override when that toggle is off).
+                self.stt_engine.record(&model, "");
+            }
+        }
+        // Only a click on the bar should anchor the panel to the island; the New recording
+        // button inside the panel must not make the panel jump to itself.
+        let anchor = if matches!(at.slot, Slot::Bar(_)) { Some(at.from) } else { None };
+        self.open(What::Speech(SpeechView::Mini), Some(at.monitor), anchor);
+        self.after(Tick::Speech, 20);
+    }
+
+    fn speech_tab(&mut self, tab: SttTab) {
+        self.st.stt_tab = tab;
+        self.st.stt_selected = None;
+        self.st.stt_editor = None;
+        self.st.stt_notice.clear();
+        self.dirty |= topic::STT;
+        match tab {
+            SttTab::History => self.stt_engine.history(false),
+            SttTab::Failed => self.stt_engine.history(true),
+            SttTab::Timing => self.stt_engine.chart(&self.st.stt.model),
+            SttTab::Options => {
+                self.stt_seed_fields();
+                self.stt_engine.devices();
+                self.stt_engine.check_health();
+                self.after(Tick::Speech, 50);
+            }
+        }
+    }
+
+    fn speech_edit(&mut self, id: i64) {
+        let e = self
+            .st
+            .stt_history
+            .iter()
+            .chain(self.st.stt_failed.iter())
+            .find(|e| e.id == id)
+            .cloned();
+        let Some(e) = e else { return };
+        self.set_field(None);
+        // Hard-wrap before editing so every caret position has a fixed visual row. Saving keeps
+        // those line breaks; the words themselves are never changed by this.
+        self.st.stt_editor = Some(TextArea::new(&smooth_core::edit::hard_wrap(&e.text, 100)));
+        self.st.stt_edit_id = id;
+        self.st.stt_notice.clear();
+        self.dirty |= topic::STT;
+    }
+
+    fn speech_save_edit(&mut self) {
+        let Some(ta) = self.st.stt_editor.take() else { return };
+        let text = ta.text.trim().to_string();
+        if text.is_empty() {
+            self.st.stt_notice = tr("A transcript cannot be empty").into();
+            self.st.stt_editor = Some(ta);
+            self.dirty |= topic::STT;
+            return;
+        }
+        let id = self.st.stt_edit_id;
+        self.stt_engine.edit(id, text.clone());
+        self.st.stt_notice = tr("Saved and copied to clipboard").into();
+        self.st.stt_edit_id = 0;
+        self.stt_engine.history(self.st.stt_tab == SttTab::Failed);
+        self.dirty |= topic::STT;
+    }
+
+    fn speech_delete(&mut self, id: i64) {
+        self.stt_engine.delete(id);
+        if self.st.stt_selected == Some(id) {
+            self.st.stt_selected = None;
+        }
+        self.st.stt_editor = None;
+        let failed = self.st.stt_tab == SttTab::Failed;
+        self.stt_engine.history(failed);
+        if failed {
+            self.stt_engine.history(false);
+        }
+        self.st.stt_notice.clear();
+        self.dirty |= topic::STT;
+    }
+
+    /// Put the editable configuration values into the text fields.
+    pub fn stt_seed_fields(&mut self) {
+        let c = &self.st.cfg;
+        for (f, t) in [
+            (Field::SttProxy, &c.stt.proxy_url),
+            (Field::SttKey, &c.stt.api_key),
+            (Field::SttModel, &c.stt.model),
+            (Field::SttDevice, &c.stt.device),
+            (Field::SttFfmpeg, &c.stt.ffmpeg),
+            (Field::SttDb, &c.stt.db_path),
+        ] {
+            self.st.drafts.insert(f, TextBox::new(t));
+        }
+        let fallback = c.stt.fallback_devices.join(", ");
+        self.st.drafts.insert(Field::SttFallback, TextBox::new(&fallback));
+    }
+
     pub fn copy(&self, t: &str) -> bool {
         // Automatic checks leave the user's clipboard alone.
         if self.run.hands_off {
@@ -583,7 +792,11 @@ impl App {
                     self.say(tr("There is no such file"), &from);
                 }
             }
-            Field::Name | Field::Font | Field::Github => self.set_field(None),
+            Field::Name | Field::Font | Field::Github | Field::SttProxy | Field::SttKey | Field::SttModel | Field::SttDevice | Field::SttFallback | Field::SttFfmpeg | Field::SttDb => {
+                self.commit_field();
+                self.set_field(None);
+                self.dirty |= topic::STT | topic::VIEW;
+            }
         }
     }
     /// Fields that hold a setting take effect when they are left.
@@ -598,7 +811,37 @@ impl App {
                 let name = t.trim_end_matches('/').rsplit(['/', '@']).next().unwrap_or("").to_string();
                 self.set(|c| c.feeds.github = name)
             }
+            Field::SttProxy => self.set(|c| c.stt.proxy_url = t),
+            Field::SttKey => self.set(|c| c.stt.api_key = t),
+            Field::SttModel => self.set(|c| c.stt.model = t),
+            Field::SttDevice => {
+                // Committing an unchanged field (for example when a panel closes) must not turn
+                // off the Windows-default toggle; only a real manual edit becomes an override.
+                let changed = t != self.st.cfg.stt.device;
+                self.set(move |c| {
+                    c.stt.device = t;
+                    if changed {
+                        c.stt.use_windows_default = false;
+                    }
+                })
+            }
+            Field::SttFfmpeg => {
+                self.set(|c| c.stt.ffmpeg = if t.is_empty() { "ffmpeg".into() } else { t });
+                self.stt_engine.devices();
+            }
+            Field::SttDb => self.set(|c| c.stt.db_path = t),
+            Field::SttFallback => {
+                let list: Vec<String> = t
+                    .split([',', ';', '|'])
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                self.set(|c| c.stt.fallback_devices = list);
+            }
             _ => {}
+        }
+        if matches!(f, Field::SttProxy | Field::SttKey | Field::SttModel | Field::SttFfmpeg | Field::SttDb) {
+            self.after(Tick::Speech, 50);
         }
     }
 

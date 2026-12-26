@@ -72,8 +72,8 @@ pub fn draw(ui: &mut Ui, i: Island) {
     if let Some(whole) = whole(st, i) {
         let a = ui.p.area();
         let s = ui.spot(a, &whole.0, a.h / 2.0, whole.1);
-        s.alt = Act::Open(What::Menu(Menu::Bar));
-        s.detail = detail(st, i);
+        s.alt = if i == Island::Speech { Act::Open(What::Speech(SpeechView::Full)) } else { Act::Open(What::Menu(Menu::Bar)) };
+        s.detail = if i == Island::Speech { speech_detail(st) } else { detail(st, i) };
         s.take = st.shot.map(|s| s.id).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
         // Without words on it, it says them when pointed at.
         s.tip = (i == Island::Ai && st.cfg.ai.detail == Detail::Rings).then(|| s.detail.clone());
@@ -98,8 +98,31 @@ fn detail(st: &State, i: Island) -> String {
             what + &all.join(", ")
         }
         Island::ScreenTime => span(st.screen.total(Date::of(st.now))),
+        Island::Speech => speech_detail(st),
         _ => String::new(),
     }
+}
+
+/// What the microphone island is doing, in words for the tooltip and screen readers.
+fn speech_detail(st: &State) -> String {
+    use smooth_stt::Phase;
+    let s = &st.stt;
+    match s.phase {
+        Phase::Starting => tr("Speech to text: initializing microphone").into(),
+        Phase::Recording if s.paused => tr("Speech to text: paused").into(),
+        Phase::Recording => format!("{} {}", tr("Speech to text: recording"), clock_ms(s.elapsed_ms)),
+        Phase::Stopping => tr("Speech to text: finalizing").into(),
+        Phase::Transcribing => format!("{} {}", tr("Speech to text: transcribing"), clock_ms(s.elapsed_ms)),
+        Phase::Result if !s.error.is_empty() => format!("{}: {}", tr("Speech to text error"), s.error),
+        Phase::Result if s.empty => tr("Speech to text: nothing transcribed").into(),
+        Phase::Result => tr("Speech to text: copied to clipboard").into(),
+        Phase::Idle => tr("Speech to text: click to record, right-click for history").into(),
+    }
+}
+
+fn clock_ms(ms: u64) -> String {
+    let s = ms / 1000;
+    format!("{}:{:02}", s / 60, s % 60)
 }
 
 /// Islands that are one big button: what they are called and what they open.
@@ -135,6 +158,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::Github => w("GitHub"),
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
+        Island::Speech => Some((tr("Speech to text").to_string(), Act::Mic)),
         Island::Status | Island::Apps | Island::Tray => None,
     }
 }
@@ -417,6 +441,44 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             }
             f.gap(5.0);
             f.text(&span(st.screen.total(day)), 13.0, 600, c.text);
+        }
+        Island::Speech => {
+            use smooth_stt::Phase;
+            let s = &st.stt;
+            let (glyph, col) = match s.phase {
+                Phase::Starting => (g::MIC, c.warn),
+                Phase::Recording if s.paused => (g::PAUSE, c.warn),
+                Phase::Recording => (g::MIC, c.bad),
+                Phase::Stopping | Phase::Transcribing => (g::MIC, c.accent),
+                Phase::Result if !s.error.is_empty() => (g::MIC, c.warn),
+                Phase::Result if s.empty => (g::MIC, c.warn),
+                Phase::Result => (g::CHECK, c.good),
+                Phase::Idle => (g::MIC, c.text),
+            };
+            f.icon(glyph, 15.0, col);
+            match s.phase {
+                Phase::Starting => {
+                    f.gap(6.0);
+                    f.text("...", 12.5, 600, c.dim);
+                }
+                Phase::Recording if s.paused => {
+                    f.gap(7.0);
+                    f.sized(&clock_ms(s.elapsed_ms), "88:88", 12.5, 600, c.warn);
+                }
+                Phase::Recording => {
+                    f.gap(7.0);
+                    f.sized(&clock_ms(s.elapsed_ms), "88:88", 12.5, 600, c.bad);
+                }
+                Phase::Transcribing => {
+                    f.gap(7.0);
+                    f.sized(&clock_ms(s.elapsed_ms), "88:88", 12.5, 600, c.accent);
+                }
+                Phase::Result if !s.copied && s.error.is_empty() && !s.empty => {
+                    f.gap(6.0);
+                    f.text(tr("copy failed"), 12.0, 400, c.warn);
+                }
+                _ => {}
+            }
         }
         Island::Wallpaper => {
             f.x = 5.0;

@@ -26,6 +26,7 @@ fn page(p: Page) -> (char, &'static str) {
         Page::Search => (g::SEARCH, tr("Start and search")),
         Page::Alerts => (g::BELL, tr("Notifications")),
         Page::Keys => (g::KEYBOARD, tr("Shortcuts")),
+        Page::Speech => (g::MIC, tr("Speech to text")),
         Page::Ai => (g::BOLT, tr("AI limits")),
         Page::Feeds => (g::GLOBE, tr("Weather and accounts")),
         Page::Privacy => (g::SHIELD, tr("Privacy")),
@@ -181,6 +182,7 @@ pub fn island_name(i: Island) -> &'static str {
         Island::Github => "GitHub",
         Island::ScreenTime => tr("Screen time"),
         Island::Wallpaper => tr("Wallpaper"),
+        Island::Speech => tr("Speech to text"),
     }
 }
 
@@ -351,6 +353,33 @@ fn rows(l: &mut List, p: Page) {
                 }
             }
             l.note(tr("While a window that runs as administrator is in front, Windows keeps these keys to itself."));
+        }
+        Page::Speech => {
+            l.section(tr("Connection"));
+            l.field(tr("LiteLLM proxy URL"), tr("Base address without the transcription path"), Field::SttProxy, "https://...");
+            l.field(tr("API key"), tr("Stored locally in config.toml; masked here"), Field::SttKey, "sk-...");
+            l.field(tr("Model"), tr("Transcription model on the proxy"), Field::SttModel, "parakeet-tdt");
+            let hs = if !st.stt.health_checked {
+                tr("Not checked yet").to_string()
+            } else if st.stt.health_ok {
+                format!("{} - {}", tr("LiteLLM ready"), st.stt.health_detail)
+            } else {
+                format!("{}: {}", tr("LiteLLM not ready"), st.stt.health_detail)
+            };
+            l.button(tr("Connection test"), &hs, tr("Check now"), Act::SpeechHealth);
+            l.section(tr("Microphone"));
+            let wd = st.stt_windows_default.clone();
+            let wsub = if wd.is_empty() { tr("Windows did not report a default microphone").to_string() } else { format!("{}: {}", tr("Windows default"), wd) };
+            l.toggle(tr("Use the Windows default microphone"), &wsub, cfg.stt.use_windows_default, |c| c.stt.use_windows_default ^= true);
+            l.field(tr("Preferred microphone"), tr("Manual override used when the Windows default toggle is off"), Field::SttDevice, "Microphone (...)");
+            l.field(tr("Fallback preference"), tr("Comma-separated fragments in priority order"), Field::SttFallback, "airpods, earpods, headset");
+            l.field(tr("FFmpeg executable"), tr("Name on PATH or a full path"), Field::SttFfmpeg, "ffmpeg");
+            l.button(tr("Detected microphones"), if st.stt_devices.is_empty() { tr("Also listed in the speech panel") } else { tr("Also listed in the speech panel") }, tr("Refresh"), Act::SpeechDevices);
+            l.section(tr("History and behaviour"));
+            l.field(tr("History database"), tr("Empty uses the stt CLI database"), Field::SttDb, "C:\\...\\stt.db");
+            l.toggle(tr("Copy successful transcripts to the clipboard"), "", cfg.stt.auto_copy, |c| c.stt.auto_copy ^= true);
+            l.button(tr("Speech panel"), tr("History, failed recordings, timing model, microphone picker"), tr("Open"), Act::SpeechOpenFull);
+            l.note(tr("Click the microphone on the bar to record or stop. Right-click it for the full panel. Everything is also stored under [stt] in %LOCALAPPDATA%\\Smooth\\config.toml."));
         }
         Page::Ai => {
             l.section(tr("Where the numbers come from"));

@@ -118,6 +118,197 @@ impl TextBox {
     }
 }
 
+/// A small multi-line text editor for transcripts. It stores explicit newlines; the speech panel
+/// hard-wraps display lines before editing so every caret position has a fixed row and column.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextArea {
+    pub text: String,
+    pub caret: usize,
+    pub anchor: usize,
+}
+
+impl TextArea {
+    pub fn new(text: &str) -> Self {
+        let mut t = Self::default();
+        t.set(text);
+        t
+    }
+    pub fn set(&mut self, text: &str) {
+        let clean: String = text.replace("\r\n", "\n").replace('\r', "\n").chars().filter(|c| *c == '\n' || *c == '\t' || !c.is_control()).take(50_000).collect();
+        self.text = clean;
+        let n = self.text.chars().count();
+        self.caret = n;
+        self.anchor = n;
+    }
+    pub fn len(&self) -> usize {
+        self.text.chars().count()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+    pub fn selection(&self) -> (usize, usize) {
+        (self.caret.min(self.anchor), self.caret.max(self.anchor))
+    }
+    pub fn selected(&self) -> String {
+        let (a, b) = self.selection();
+        self.text.chars().skip(a).take(b - a).collect()
+    }
+    pub fn before(&self, at: usize) -> String {
+        self.text.chars().take(at).collect()
+    }
+    fn replace(&mut self, a: usize, b: usize, with: &str) {
+        let tail: String = self.text.chars().skip(b).collect();
+        self.text = self.before(a) + with + &tail;
+        self.caret = a + with.chars().count();
+        self.anchor = self.caret;
+    }
+    /// Insert typed or pasted text. Line breaks are kept; other controls become spaces.
+    pub fn insert(&mut self, s: &str) {
+        let clean: String = s.replace("\r\n", "\n").replace('\r', "\n").chars().map(|c| if c == '\n' || c == '\t' || !c.is_control() { c } else { ' ' }).take(50_000).collect();
+        let (a, b) = self.selection();
+        let room = 50_000usize.saturating_sub(self.len() - (b - a));
+        let clean: String = clean.chars().take(room).collect();
+        self.replace(a, b, &clean);
+    }
+    fn line_bounds(&self, at: usize) -> (usize, usize) {
+        let c: Vec<char> = self.text.chars().collect();
+        let at = at.min(c.len());
+        let start = c[..at].iter().rposition(|x| *x == '\n').map_or(0, |i| i + 1);
+        let end = c[at..].iter().position(|x| *x == '\n').map_or(c.len(), |i| at + i);
+        (start, end)
+    }
+    fn column(&self, at: usize) -> usize {
+        at - self.line_bounds(at).0
+    }
+    fn move_line(&self, up: bool, col: usize) -> usize {
+        let (start, end) = self.line_bounds(self.caret);
+        if up {
+            if start == 0 {
+                return 0;
+            }
+            let prev_end = start - 1;
+            let prev_start = self.line_bounds(prev_end).0;
+            prev_start + col.min(prev_end - prev_start)
+        } else {
+            if end >= self.len() {
+                return self.len();
+            }
+            let next_start = end + 1;
+            let next_end = self.line_bounds(next_start).1;
+            (next_start + col.min(next_end - next_start)).min(self.len())
+        }
+    }
+    pub fn go(&mut self, m: Move, select: bool) {
+        let (a, b) = self.selection();
+        let target = match m {
+            Move::Left if !select && a != b => a,
+            Move::Right if !select && a != b => b,
+            Move::Left => self.caret.saturating_sub(1),
+            Move::Right => (self.caret + 1).min(self.len()),
+            Move::WordLeft => {
+                let c: Vec<char> = self.text.chars().collect();
+                let mut i = self.caret;
+                while i > 0 && c[i - 1].is_whitespace() {
+                    i -= 1;
+                }
+                while i > 0 && !c[i - 1].is_whitespace() {
+                    i -= 1;
+                }
+                i
+            }
+            Move::WordRight => {
+                let c: Vec<char> = self.text.chars().collect();
+                let mut i = self.caret;
+                while i < c.len() && !c[i].is_whitespace() {
+                    i += 1;
+                }
+                while i < c.len() && c[i].is_whitespace() && c[i] != '\n' {
+                    i += 1;
+                }
+                i
+            }
+            Move::Start => self.line_bounds(self.caret).0,
+            Move::End => self.line_bounds(self.caret).1,
+        };
+        self.caret = target.min(self.len());
+        if !select {
+            self.anchor = self.caret;
+        }
+    }
+    pub fn up(&mut self, select: bool) {
+        let col = self.column(self.caret);
+        self.caret = self.move_line(true, col);
+        if !select {
+            self.anchor = self.caret;
+        }
+    }
+    pub fn down(&mut self, select: bool) {
+        let col = self.column(self.caret);
+        self.caret = self.move_line(false, col);
+        if !select {
+            self.anchor = self.caret;
+        }
+    }
+    pub fn select_all(&mut self) {
+        self.anchor = 0;
+        self.caret = self.len();
+    }
+    pub fn delete(&mut self, m: Move) {
+        let (a, b) = self.selection();
+        if a != b {
+            self.replace(a, b, "");
+            return;
+        }
+        let t = match m {
+            Move::Left => self.caret.saturating_sub(1),
+            Move::Right => (self.caret + 1).min(self.len()),
+            _ => {
+                self.go(m, false);
+                return;
+            }
+        };
+        if t != self.caret {
+            let lo = t.min(self.caret);
+            let hi = t.max(self.caret);
+            self.replace(lo, hi, "");
+        }
+    }
+    /// Newlines currently shown, for scrolling the editor to the caret.
+    pub fn line_of(&self, at: usize) -> usize {
+        self.text.chars().take(at.min(self.len())).filter(|c| *c == '\n').count()
+    }
+}
+
+/// Wrap long lines on spaces so the editor never has to map a caret through soft wrapping.
+pub fn hard_wrap(text: &str, width: usize) -> String {
+    let width = width.max(20);
+    let mut out: Vec<String> = vec![];
+    for para in text.replace("\r\n", "\n").split('\n') {
+        let mut line = String::new();
+        for word in para.split(' ') {
+            if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
+                out.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            if word.chars().count() > width {
+                // A pasted URL or a very long token: split it rather than lose it.
+                for ch in word.chars() {
+                    if line.chars().count() >= width {
+                        out.push(std::mem::take(&mut line));
+                    }
+                    line.push(ch);
+                }
+            } else {
+                line.push_str(word);
+            }
+        }
+        out.push(line);
+    }
+    out.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

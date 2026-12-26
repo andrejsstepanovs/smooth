@@ -4,7 +4,7 @@ use smooth_core::agents::{Agent, Phase};
 use smooth_core::color::{Color, Palette};
 use smooth_core::config::{Agents, AppsOn, Config, Island};
 use smooth_core::date::Date;
-use smooth_core::edit::TextBox;
+use smooth_core::edit::{TextArea, TextBox};
 use smooth_core::feeds::{Town, Weather};
 use smooth_core::ics::Event;
 use smooth_core::release::{Release, Version};
@@ -41,10 +41,28 @@ pub enum What {
     Windows(String),
     /// One of them, taken from there by the pointer.
     Carried(isize),
+    /// Speech to text: the small live recorder or the full history/options panel.
+    Speech(SpeechView),
     Menu(Menu),
     Tip(String),
     Settings(Page),
     Welcome(u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeechView {
+    /// The small window: timer, microphone level, pause/stop and the transcription progress bar.
+    Mini,
+    /// Right-click: past conversations, failures, timing and options.
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SttTab {
+    History,
+    Failed,
+    Timing,
+    Options,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,13 +98,14 @@ pub enum Page {
     Search,
     Alerts,
     Keys,
+    Speech,
     Ai,
     Feeds,
     Privacy,
     About,
 }
 impl Page {
-    pub const ALL: [Page; 11] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 12] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Speech, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -114,6 +133,14 @@ pub enum Field {
     Filter,
     /// The search in what was copied.
     Clips,
+    // Speech to text. These are saved when Enter is pressed or the field is left.
+    SttProxy,
+    SttKey,
+    SttModel,
+    SttDevice,
+    SttFallback,
+    SttFfmpeg,
+    SttDb,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -212,6 +239,26 @@ pub enum Act {
     Copy(String),
     Town(Town),
     Set(Change),
+    /// Left click on the speech island: record, stop, or show what is happening.
+    Mic,
+    /// Right click opening of the full speech panel is Act::Open(What::Speech(Full)).
+    SpeechTab(SttTab),
+    SpeechSelect(Option<i64>, bool),
+    SpeechCopy(String),
+    SpeechEdit(i64),
+    SpeechSaveEdit,
+    SpeechCancelEdit,
+    SpeechRetry(i64),
+    SpeechDelete(i64),
+    SpeechClearFailed,
+    SpeechDevices,
+    SpeechPickDevice(String),
+    SpeechHealth,
+    SpeechOpenFull,
+    SpeechPause,
+    SpeechStop,
+    SpeechCancel,
+    SpeechSaveOptions,
     Autostart(bool),
     ClaudeSetup,
     /// Ask for a new version now.
@@ -421,6 +468,22 @@ pub struct State {
     pub main: isize,
     pub claude_ready: bool,
     pub autostart: bool,
+
+    // Speech to text. The engine lives on App; only its last snapshot and UI state are here.
+    pub stt: smooth_stt::Status,
+    pub stt_tab: SttTab,
+    pub stt_history: Vec<smooth_stt::Entry>,
+    pub stt_failed: Vec<smooth_stt::Entry>,
+    pub stt_selected: Option<i64>,
+    pub stt_selected_failed: bool,
+    pub stt_devices: Vec<String>,
+    pub stt_devices_error: String,
+    /// Friendly name of the default recording device Windows reports, refreshed with the devices.
+    pub stt_windows_default: String,
+    pub stt_notice: String,
+    pub stt_chart: Option<(String, Vec<(i64, i64)>, smooth_stt::Fit)>,
+    pub stt_editor: Option<TextArea>,
+    pub stt_edit_id: i64,
 }
 
 impl State {
@@ -501,6 +564,19 @@ impl State {
             main: 0,
             claude_ready: false,
             autostart: false,
+            stt: Default::default(),
+            stt_tab: SttTab::History,
+            stt_history: vec![],
+            stt_failed: vec![],
+            stt_selected: None,
+            stt_selected_failed: false,
+            stt_devices: vec![],
+            stt_devices_error: String::new(),
+            stt_windows_default: String::new(),
+            stt_notice: String::new(),
+            stt_chart: None,
+            stt_editor: None,
+            stt_edit_id: 0,
         }
     }
     pub fn today(&self) -> Date {

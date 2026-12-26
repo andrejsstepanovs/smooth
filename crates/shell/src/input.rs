@@ -656,7 +656,7 @@ impl App {
         let Some((left, size)) = self.screens[n].surface(slot).and_then(|s| s.page.edit(f).map(|(r, q)| (r.x + s.rect.x, q))) else { return };
         let sh = self.gfx.shared.clone();
         let Some(t) = self.st.drafts.get_mut(&f) else { return };
-        let shown = if f == Field::WifiPassword { "•".repeat(t.len()) } else { t.text.clone() };
+        let shown = if matches!(f, Field::WifiPassword | Field::SttKey) { "•".repeat(t.len()) } else { t.text.clone() };
         t.place(sh.char_at(&shown, size, 400, x - left), select);
         self.dirty |= topic::EDIT;
     }
@@ -675,8 +675,8 @@ impl App {
             VK_A if ctrl => t.select_all(),
             VK_C | VK_X | VK_INSERT if ctrl => {
                 let s = t.selected();
-                // A password is never copied out.
-                if !s.is_empty() && f != Field::WifiPassword {
+                // Passwords and API keys are never copied out.
+                if !s.is_empty() && !matches!(f, Field::WifiPassword | Field::SttKey) {
                     clipboard::write(host, &clipboard::Clip::Text(s));
                     if k == VK_X {
                         t.insert("");
@@ -694,6 +694,13 @@ impl App {
         self.st.drafts[&f].text != before
     }
     pub fn typed(&mut self, c: char) {
+        if let Some(t) = &mut self.st.stt_editor {
+            if !c.is_control() || c == '\n' || c == '\t' {
+                t.insert(c.encode_utf8(&mut [0; 4]));
+                self.dirty |= topic::STT;
+            }
+            return;
+        }
         if c.is_control() || win::held(VK_CONTROL) && !win::held(VK_MENU) {
             return;
         }
@@ -730,6 +737,10 @@ impl App {
         let k = VIRTUAL_KEY(k);
         let (ctrl, shift) = (win::held(VK_CONTROL), win::held(VK_SHIFT));
         if self.shown.panel.is_none() && self.shown.menu.is_none() {
+            return;
+        }
+        if self.st.stt_editor.is_some() {
+            self.stt_editor_key(k, ctrl, shift);
             return;
         }
         let menu = self.shown.menu.is_some();
@@ -798,6 +809,48 @@ impl App {
             VK_DOWN => self.go(0.0, 1.0),
             _ => {}
         }
+    }
+    /// Keyboard handling for the transcript editor while it is open.
+    fn stt_editor_key(&mut self, k: VIRTUAL_KEY, ctrl: bool, shift: bool) {
+        let host = self.link_host();
+        let mut act = None;
+        if let Some(t) = &mut self.st.stt_editor {
+            match k {
+                VK_ESCAPE => act = Some(Act::SpeechCancelEdit),
+                VK_RETURN if ctrl || shift => t.insert("\n"),
+                VK_RETURN => act = Some(Act::SpeechSaveEdit),
+                VK_LEFT => t.go(if ctrl { Move::WordLeft } else { Move::Left }, shift),
+                VK_RIGHT => t.go(if ctrl { Move::WordRight } else { Move::Right }, shift),
+                VK_UP => t.up(shift),
+                VK_DOWN => t.down(shift),
+                VK_HOME => t.go(Move::Start, shift),
+                VK_END => t.go(Move::End, shift),
+                VK_TAB => t.insert("\t"),
+                VK_BACK => t.delete(if ctrl { Move::WordLeft } else { Move::Left }),
+                VK_DELETE => t.delete(if ctrl { Move::WordRight } else { Move::Right }),
+                VK_A if ctrl => t.select_all(),
+                VK_C | VK_X | VK_INSERT if ctrl => {
+                    let s = t.selected();
+                    if !s.is_empty() {
+                        clipboard::write(host, &clipboard::Clip::Text(s));
+                        if k == VK_X {
+                            t.insert("");
+                        }
+                    }
+                }
+                VK_V if ctrl => {
+                    if let Some(clipboard::Clip::Text(s)) = clipboard::read(host) {
+                        t.insert(&s);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(a) = act {
+            let at = self.keyboard();
+            self.act(a, at);
+        }
+        self.dirty |= topic::STT;
     }
     /// An action started from the keyboard happens on the open panel.
     pub fn keyboard(&self) -> At {

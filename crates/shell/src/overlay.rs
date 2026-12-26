@@ -61,6 +61,7 @@ pub fn panel_owner(w: &What) -> Option<Island> {
         What::Start => Some(Island::Apps),
         What::Code | What::Clips | What::Shot | What::Update => Some(Island::Pill),
         What::Quick(_) => Some(Island::Status),
+        What::Speech(_) => Some(Island::Speech),
         _ => None,
     }
 }

@@ -105,11 +105,25 @@ pub enum Island {
     ScreenTime,
     Wallpaper,
     Tray,
+    Speech,
 }
 
 impl Island {
-    pub const ALL: &'static [Island] =
-        &[Island::Status, Island::Pill, Island::Apps, Island::Memory, Island::Cpu, Island::Disk, Island::Network, Island::Ai, Island::Github, Island::ScreenTime, Island::Wallpaper, Island::Tray];
+    pub const ALL: &'static [Island] = &[
+        Island::Status,
+        Island::Pill,
+        Island::Apps,
+        Island::Memory,
+        Island::Cpu,
+        Island::Disk,
+        Island::Network,
+        Island::Ai,
+        Island::Github,
+        Island::ScreenTime,
+        Island::Wallpaper,
+        Island::Tray,
+        Island::Speech,
+    ];
     /// The pill and the apps are the bar itself; the rest can be switched off.
     pub fn fixed(self) -> bool {
         matches!(self, Island::Pill | Island::Apps | Island::Status)
@@ -129,6 +143,112 @@ pub struct Config {
     pub games: Games,
     pub feeds: Feeds,
     pub ai: Ai,
+    pub stt: Stt,
+}
+
+/// Speech to text. Every value comes from here or from the settings panel; nothing is baked in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Stt {
+    /// Base address of the LiteLLM proxy, without /v1/audio/transcriptions.
+    pub proxy_url: String,
+    /// Sent as `Authorization: Bearer ...`.
+    pub api_key: String,
+    /// Transcription model on the proxy.
+    pub model: String,
+    /// Follow the default recording device selected in Windows itself.
+    pub use_windows_default: bool,
+    /// DirectShow microphone name used when `use_windows_default` is off.
+    pub device: String,
+    /// Name fragments tried, in order, when the preferred microphone is absent.
+    pub fallback_devices: Vec<String>,
+    /// FFmpeg executable, on PATH or a full path.
+    pub ffmpeg: String,
+    /// SQLite history. Empty means the stt CLI's standard database.
+    pub db_path: String,
+    /// Copy every successful transcript to the clipboard. Speech to text only ever uses the clipboard.
+    pub auto_copy: bool,
+    /// Seconds before a transcription request is abandoned.
+    pub timeout_seconds: u64,
+}
+
+impl Default for Stt {
+    fn default() -> Self {
+        Self {
+            proxy_url: String::new(),
+            api_key: String::new(),
+            model: String::new(),
+            use_windows_default: true,
+            device: String::new(),
+            fallback_devices: vec!["airpods".into(), "earpods".into(), "headset".into()],
+            ffmpeg: "ffmpeg".into(),
+            db_path: String::new(),
+            auto_copy: true,
+            timeout_seconds: 120,
+        }
+    }
+}
+
+impl Stt {
+    /// The same database the stt CLI and tray use when no other path is set.
+    pub fn database(&self) -> std::path::PathBuf {
+        if !self.db_path.trim().is_empty() {
+            return std::path::PathBuf::from(self.db_path.trim());
+        }
+        let base = std::env::var("XDG_DATA_HOME").ok().filter(|s| !s.is_empty()).map(std::path::PathBuf::from).or_else(|| {
+            std::env::var("USERPROFILE").ok().filter(|s| !s.is_empty()).map(|h| std::path::PathBuf::from(h).join(".local").join("share"))
+        });
+        base.unwrap_or_else(|| std::path::PathBuf::from(".")).join("stt").join("stt.db")
+    }
+    /// Fill still-empty values from the environments the stt CLI understands. Called once, before
+    /// the settings are written, so later edits in the panel are never silently overridden.
+    pub fn import_env(&mut self) {
+        let mut vars: BTreeMap<String, String> = std::env::vars().collect();
+        let mut files = vec![];
+        if let Ok(p) = std::env::var("STT_ENV_FILE") {
+            files.push(std::path::PathBuf::from(p));
+        }
+        files.push(std::env::current_dir().unwrap_or_default().join(".env"));
+        if let Ok(home) = std::env::var("USERPROFILE") {
+            files.push(std::path::PathBuf::from(&home).join(".config").join("stt").join(".env"));
+        }
+        for f in files {
+            if let Ok(text) = std::fs::read_to_string(&f) {
+                for line in text.lines() {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    if let Some((k, v)) = line.split_once('=') {
+                        vars.entry(k.trim().to_string()).or_insert_with(|| v.trim().trim_matches('"').trim_matches('\'').to_string());
+                    }
+                }
+            }
+        }
+        let get = |k: &str| vars.get(k).cloned().unwrap_or_default();
+        if self.proxy_url.is_empty() {
+            self.proxy_url = get("STT_LITELLM_URL");
+        }
+        if self.api_key.is_empty() {
+            self.api_key = get("STT_LITELLM_KEY");
+        }
+        if self.model.is_empty() {
+            self.model = get("STT_MODEL");
+        }
+        if self.device.is_empty() {
+            self.device = get("STT_DEVICE");
+        }
+        if self.db_path.is_empty() {
+            self.db_path = get("STT_DB");
+        }
+        let raw = get("STT_FALLBACK_DEVICE");
+        if !raw.trim().is_empty() {
+            let list: Vec<String> = raw.split([',', ';', '|']).map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
+            if !list.is_empty() {
+                self.fallback_devices = list;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -324,7 +444,7 @@ impl Default for Bar {
         use Island::*;
         Self {
             edge: Edge::Bottom,
-            order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
+            order: vec![Disk, Memory, Cpu, Speech, Apps, Pill, Status, Ai],
             all_screens: true,
             apps_on: AppsOn::Everywhere,
             floating_panels: false,
@@ -419,6 +539,7 @@ impl Config {
             games: section(&t, "games"),
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
+            stt: section(&t, "stt"),
         };
         c.repair();
         c
@@ -438,6 +559,10 @@ impl Config {
         }
         self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
+        self.stt.timeout_seconds = self.stt.timeout_seconds.clamp(5, 900);
+        if self.stt.ffmpeg.trim().is_empty() {
+            self.stt.ffmpeg = "ffmpeg".into();
+        }
     }
     pub fn load(path: &Path) -> Config {
         let Some(t) = crate::store::read(path) else { return Config::default() };
