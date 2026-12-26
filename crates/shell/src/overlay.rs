@@ -21,6 +21,7 @@ use windows::core::*;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::*;
+use windows_numerics::{Vector2, Vector3};
 
 /// Something open on a screen.
 #[derive(Clone, Debug, PartialEq)]
@@ -141,6 +142,8 @@ pub struct Overlay {
     /// The islands, and what opens above them.
     bars: ContainerVisual,
     panels: ContainerVisual,
+    /// Black behind the strip reserved for the bar.
+    shade: SpriteVisual,
     touch: Touch,
     style: GlassStyle,
     wall: Option<Layer>,
@@ -194,6 +197,10 @@ impl Overlay {
         let (bars, panels) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?);
         let glow = st.pal.accent;
         let touch = Touch::new(gfx, (620.0 * scale, 150.0 * scale), glow.alpha(0.55))?;
+        let shade = c.CreateSpriteVisual()?;
+        shade.SetBrush(&c.CreateColorBrushWithColor(smooth_compose::glass::ui_color(smooth_core::color::rgb(0)))?)?;
+        shade.SetIsVisible(false)?;
+        root.Children()?.InsertAtTop(&shade)?;
         root.Children()?.InsertAtTop(&touch.visual)?;
         root.Children()?.InsertAtTop(&bars)?;
         root.Children()?.InsertAtTop(&panels)?;
@@ -207,6 +214,7 @@ impl Overlay {
             _target: target,
             bars,
             panels,
+            shade,
             touch,
             style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st))?,
             wall: None,
@@ -270,12 +278,17 @@ impl Overlay {
 
     /// Keep maximised windows off the bar.
     pub fn reserve(&mut self, st: &State, on: bool) {
+        let h = (layout::STRIP * self.scale).round();
+        let top = st.cfg.bar.edge == Edge::Top;
+        let _ = self.shade.SetOffset(Vector3 { X: 0.0, Y: if top { 0.0 } else { self.m.h as f32 - h }, Z: 0.0 });
+        let _ = self.shade.SetSize(Vector2 { X: self.m.w as f32, Y: h });
+        let _ = self.shade.SetIsVisible(on);
         if !on {
             self.strip = None;
             return;
         }
-        let height = (layout::STRIP * self.scale).round() as i32;
-        self.strip.get_or_insert_with(|| Strip::new(self.show, win::STRIP)).set(&self.m, st.cfg.bar.edge == Edge::Top, height);
+        let height = h as i32;
+        self.strip.get_or_insert_with(|| Strip::new(self.show, win::STRIP)).set(&self.m, top, height);
     }
     /// The part of the monitor the bar needs, down to the edge: `left, top, right, bottom`.
     pub fn area(&self, st: &State) -> (i32, i32, i32, i32) {
