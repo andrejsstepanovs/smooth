@@ -338,8 +338,10 @@ pub enum To {
 pub struct Update {
     /// The newest one, which may be the one that is running.
     pub release: Option<Release>,
+    /// The commit of the fork's main that the offered update would build.
+    pub target: Option<String>,
     pub stage: Stage,
-    /// When GitHub answered last, in local time.
+    /// When the repository answered last, in local time.
     pub looked: Option<i64>,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -353,9 +355,11 @@ pub enum Stage {
     Failed(String),
 }
 impl Update {
-    /// A version newer than this one.
+    /// A version or commit newer than the one this copy was built from.
     pub fn newer(&self) -> Option<&Release> {
-        self.release.as_ref().filter(|r| r.version > Version::own())
+        let r = self.release.as_ref()?;
+        let moved = self.target.as_deref().is_some_and(|c| c != crate::update::build_commit());
+        (r.version > Version::own() || moved).then_some(r)
     }
     pub fn busy(&self) -> bool {
         matches!(self.stage, Stage::Fetching(_) | Stage::Ready)

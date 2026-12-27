@@ -1,13 +1,14 @@
-//! Updating. The new version is fetched, checked and tried before anything is replaced. The old file
-//! stays next to it, and that old program watches over the first seconds of the new one: if it does not
-//! start, everything goes back to how it was.
+//! Updating from the fork's `main`: fetch it, pull it, build it here, then swap the running
+//! program for the new build. The old file stays next to the new one and watches over the first
+//! seconds of it: if it does not start, everything goes back to how it was.
 use crate::jobs::{Link, Msg};
 use crate::{guard, win};
 use smooth_core::i18n::tr;
-use smooth_core::release::{self, Memory, Release, LARGEST, REPO};
+use smooth_core::release::{Memory, Note, Release, Version, REPO};
 use smooth_core::store;
-use smooth_platform::util::{sha256, thread};
-use smooth_platform::web;
+use smooth_platform::util::thread;
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -16,10 +17,14 @@ use windows::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WIND
 
 /// What came of looking for a new version.
 pub enum Answer {
-    Newest(Release),
-    /// There is no release, or none this program could use.
+    /// A newer version on the fork's main, with the commit to build.
+    Newest { release: Release, commit: String },
+    /// Running the newest commit on main.
     Nothing,
+    /// The fork could not be reached.
     Silence,
+    /// Local repository or build problem.
+    Error(String),
 }
 
 /// What is remembered between two runs.
@@ -46,56 +51,209 @@ pub fn clean_beside(exe: &Path) {
     }
 }
 
-/// GitHub shows a private repository only to those who have signed in, and `gh` has, if it is there.
-/// Smooth itself never sees a password or a token.
-fn gh(args: &[&str]) -> Option<Vec<u8>> {
-    let out = Command::new("gh").arg("api").args(args).stdin(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).output().ok()?;
-    out.status.success().then_some(out.stdout)
+/// The commit this program was built from, stamped in by `build.rs`.
+pub fn build_commit() -> &'static str {
+    env!("SMOOTH_BUILD_COMMIT")
+}
+/// The source folder this program was built from; `SMOOTH_REPO` overrides it.
+pub fn repo_dir() -> PathBuf {
+    std::env::var_os("SMOOTH_REPO").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("SMOOTH_REPO_DIR")))
+}
+fn short(commit: &str) -> String {
+    commit.chars().take(8).collect()
+}
+
+fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() { format!("git {} failed", args.join(" ")) } else { err })
+    }
+}
+
+fn version_in(toml: &str) -> Option<Version> {
+    toml.lines().find_map(|l| {
+        let v = l.trim().strip_prefix("version = ")?.trim().trim_matches('"');
+        Version::parse(v)
+    })
+}
+
+fn notes(repo: &Path, build: &str, target: &str) -> Vec<Note> {
+    let mut out = vec![];
+    if !build.is_empty() && build != target {
+        out.push(Note::Head(format!("{} → {}", short(build), short(target))));
+    }
+    let subjects = if !build.is_empty() && build != target {
+        git(repo, &["log", "--format=%s", &format!("{build}..{target}")]).ok()
+    } else {
+        None
+    };
+    let subjects = subjects.filter(|s| !s.trim().is_empty()).or_else(|| git(repo, &["log", "-n", "1", "--format=%s", target]).ok()).unwrap_or_default();
+    for line in subjects.lines().take(40) {
+        let line = line.trim();
+        if !line.is_empty() {
+            out.push(Note::Item(line.to_string()));
+        }
+    }
+    if out.is_empty() {
+        out.push(Note::Text("New commit on main".into()));
+    }
+    out
+}
+
+/// Look at the fork's main without touching the working tree. The installed copy knows the
+/// commit it was built from; if main is anywhere else, that is an update.
+fn check() -> Answer {
+    let repo = repo_dir();
+    if !repo.join(".git").exists() {
+        return Answer::Error(format!("Smooth source folder is not a git repository: {}", repo.display()));
+    }
+    let build = build_commit();
+    if build.is_empty() {
+        return Answer::Error("This copy was built without a git commit; rebuild from the source folder".into());
+    }
+    let fetched = git(&repo, &["fetch", "--quiet", "origin"]);
+    let head = git(&repo, &["rev-parse", "HEAD"]).ok();
+    let remote = if fetched.is_ok() { git(&repo, &["rev-parse", "origin/main"]).ok() } else { None };
+    let target = match (&remote, &head) {
+        (Some(r), _) if r != build => Some(r.clone()),
+        (_, Some(h)) if h != build => Some(h.clone()),
+        _ => None,
+    };
+    let Some(target) = target else {
+        return match fetched {
+            Ok(_) => Answer::Nothing,
+            Err(_) => Answer::Silence,
+        };
+    };
+    let version = git(&repo, &["show", &format!("{target}:Cargo.toml")]).ok().and_then(|t| version_in(&t)).unwrap_or_else(Version::own);
+    let page = format!("https://github.com/{REPO}/compare/{}...{}", build, target);
+    let release = Release { version, notes: notes(&repo, build, &target), url: String::new(), api: String::new(), size: 0, sum: String::new(), page };
+    Answer::Newest { release, commit: target }
 }
 
 pub fn look(link: &Link) {
     let link = link.clone();
     thread("update", move || {
-        let path = format!("repos/{REPO}/releases/latest");
-        let text = match web::get(&format!("https://api.github.com/{path}")) {
-            Err(e) if web::missing(&e) => Ok(gh(&[&path]).map(|b| String::from_utf8_lossy(&b).into_owned())),
-            r => r.map(Some),
-        };
-        link.send(Msg::Release(match text {
-            Ok(t) => t.and_then(|t| release::read(&t)).map_or(Answer::Nothing, Answer::Newest),
-            Err(_) => Answer::Silence,
-        }));
+        link.send(Msg::Release(check()));
     });
+}
+
+fn find_cargo() -> Result<PathBuf, String> {
+    if let Some(c) = std::env::var_os("CARGO").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(c));
+    }
+    let mut bases: Vec<PathBuf> = vec![];
+    if let Some(h) = std::env::var_os("CARGO_HOME") {
+        bases.push(PathBuf::from(h));
+    }
+    if let Some(h) = std::env::var_os("USERPROFILE") {
+        bases.push(PathBuf::from(h).join(".cargo"));
+    }
+    for base in bases {
+        let p = base.join("bin").join("cargo.exe");
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    Ok(PathBuf::from("cargo.exe"))
+}
+
+/// Build the pulled tree in place, reporting progress as Cargo starts its units.
+fn build_here(repo: &Path, link: Option<&Link>) -> Result<PathBuf, String> {
+    let cargo = find_cargo()?;
+    let mut cmd = Command::new(&cargo);
+    cmd.current_dir(repo).args(["build", "--release", "-p", "smooth-shell"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW.0);
+    let mut dirs: Vec<PathBuf> = cargo.parent().map(|p| vec![p.to_path_buf()]).unwrap_or_default();
+    dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+    if let Ok(joined) = std::env::join_paths(dirs) {
+        cmd.env("PATH", joined);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("{} {e}", tr("Smooth cannot start cargo:")))?;
+    let stderr = child.stderr.take().ok_or("cargo has no error stream")?;
+    let mut tail: VecDeque<String> = VecDeque::new();
+    let mut step = 0.12f32;
+    for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+        if !line.trim().is_empty() {
+            if tail.len() == 12 {
+                tail.pop_front();
+            }
+            tail.push_back(line.clone());
+        }
+        if line.trim_start().starts_with("Compiling") {
+            step = (step + 0.04).min(0.85);
+            if let Some(l) = link {
+                l.send(Msg::Fetched(step));
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| format!("cargo: {e}"))?;
+    if !status.success() {
+        let detail: Vec<String> = tail.into_iter().collect();
+        return Err(format!("cargo build failed:\n{}", detail.join("\n")));
+    }
+    Ok(repo.join("target").join("release").join("smooth.exe"))
+}
+
+fn tell(link: Option<&Link>, at: f32) {
+    if let Some(l) = link {
+        l.send(Msg::Fetched(at));
+    }
+}
+
+/// Pull the fork's main, build it here and put the built copy in place.
+fn build_and_replace(link: Option<&Link>, r: &Release, trial: bool) -> Result<(), String> {
+    let repo = repo_dir();
+    if !repo.join(".git").exists() {
+        return Err(format!("Smooth source folder is not a git repository: {}", repo.display()));
+    }
+    tell(link, 0.03);
+    git(&repo, &["pull", "--ff-only", "--quiet", "origin", "main"])?;
+    tell(link, 0.12);
+    let built = build_here(&repo, link)?;
+    tell(link, 0.9);
+    let bytes = std::fs::read(&built).map_err(|e| format!("{} {e}", tr("Smooth cannot read the built program:")))?;
+    replace(&exe(), &bytes, r, trial)
 }
 
 /// Fetch it and put it in place. When that has worked, this program only has to end.
 pub fn fetch(link: &Link, r: Release, trial: bool) {
     let link = link.clone();
     thread("update", move || {
-        let done = bytes(&link, &r).and_then(|b| replace(&exe(), &b, &r, trial));
+        let done = build_and_replace(Some(&link), &r, trial);
         link.send(Msg::Updated(done));
     });
 }
-fn bytes(link: &Link, r: &Release) -> Result<Vec<u8>, String> {
-    let mut told = 0;
-    let part = |n: usize| {
-        let p = (n as u64 * 100 / r.size.max(1)).min(100);
-        if p >= told + 2 {
-            told = p;
-            link.send(Msg::Fetched(p as f32 / 100.0));
+
+/// `smooth.exe --update`: stop a running copy, pull, build and restart with the new one.
+pub fn update_now() -> Result<(), String> {
+    match check() {
+        Answer::Newest { release, commit } => {
+            if let Some(pid) = win::call(win::Call::Quit) {
+                let _ = guard::ended(pid, Duration::from_secs(10));
+            }
+            println!("Building Smooth {} from {}…", release.version, short(&commit));
+            build_and_replace(None, &release, false)?;
+            println!("Installed; starting Smooth {}", release.version);
+            Ok(())
         }
-    };
-    let b = match web::fetch(&r.url, LARGEST as usize, part) {
-        Err(e) if web::missing(&e) => {
-            let path = r.api.strip_prefix("https://api.github.com/").unwrap_or(&r.api);
-            gh(&["-H", "Accept: application/octet-stream", path]).ok_or(e.message())?
+        Answer::Nothing => {
+            println!("Smooth is up to date ({}).", short(build_commit()));
+            Ok(())
         }
-        b => b.map_err(|e| e.message())?,
-    };
-    if b.len() as u64 != r.size || sha256(&b) != r.sum {
-        return Err(tr("What arrived is not what was published").into());
+        Answer::Silence => Err("Could not reach origin".into()),
+        Answer::Error(e) => Err(e),
     }
-    Ok(b)
 }
 
 fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), String> {
@@ -224,7 +382,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("smooth.exe");
         std::fs::write(&exe, "the old one").unwrap();
-        let r = Release { version: release::Version(9, 9, 9), notes: vec![], url: String::new(), api: String::new(), size: 0, sum: String::new(), page: String::new() };
+        let r = Release { version: Version(9, 9, 9), notes: vec![], url: String::new(), api: String::new(), size: 0, sum: String::new(), page: String::new() };
         assert!(replace(&exe, b"not a program", &r, false).is_err());
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "the old one");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);

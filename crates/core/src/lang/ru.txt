@@ -683,3 +683,6 @@ Model = Model
 open = open
 PAUSED = PAUSED
 Enter saves · Shift+Enter adds a line · Esc cancels = Enter saves · Shift+Enter adds a line · Esc cancels
+Building the new version = Building the new version
+Smooth cannot start cargo: = Smooth cannot start cargo:
+Smooth cannot read the built program: = Smooth cannot read the built program:

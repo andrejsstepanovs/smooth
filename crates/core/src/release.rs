@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 
-/// Where releases come from.
-pub const REPO: &str = "fursonek/smooth";
+/// Where updates come from.
+pub const REPO: &str = "andrejsstepanovs/smooth";
 /// The file of a release that is the program.
 const FILE: &str = "smooth.exe";
 /// Nothing this program has a reason to be bigger than.
@@ -122,6 +122,9 @@ pub struct Memory {
     pub ran: String,
     /// The newest one the user was told about.
     pub told: String,
+    /// The commit the user was told about, for local builds that share a version.
+    #[serde(default)]
+    pub told_commit: String,
     /// One that did not start and was taken back.
     pub failed: String,
 }
@@ -139,11 +142,14 @@ impl Memory {
             _ => was.filter(|w| *w < own).map(|_| News::Updated),
         }
     }
-    /// Whether this version is still news. It is only once.
-    pub fn tell(&mut self, v: Version) -> bool {
-        let new = Version::parse(&self.told).is_none_or(|t| t < v);
+    /// Whether this version or commit is still news. It is only once.
+    pub fn tell(&mut self, v: Version, commit: &str) -> bool {
+        let newer = Version::parse(&self.told).is_none_or(|t| t < v);
+        let moved = !commit.is_empty() && self.told_commit != commit;
+        let new = newer || moved;
         if new {
             self.told = v.to_string();
+            self.told_commit = commit.to_string();
         }
         new
     }
@@ -155,12 +161,12 @@ mod tests {
 
     fn answer(change: impl Fn(&mut Value)) -> Option<Release> {
         let mut v = serde_json::json!({
-            "tag_name": "v0.3.0", "draft": false, "prerelease": false, "html_url": "https://github.com/fursonek/smooth/releases/tag/v0.3.0",
+            "tag_name": "v0.3.0", "draft": false, "prerelease": false, "html_url": "https://github.com/andrejsstepanovs/smooth/releases/tag/v0.3.0",
             "body": "## New\r\n\r\n- **Updates** from the [program](https://x.y/z) itself,\r\n  with `notes`\r\n* Second\r\n\r\nThanks!\r\n",
             "assets": [{
                 "name": "smooth.exe", "size": 3000000, "digest": "sha256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
-                "url": "https://api.github.com/repos/fursonek/smooth/releases/assets/1",
-                "browser_download_url": "https://github.com/fursonek/smooth/releases/download/v0.3.0/smooth.exe",
+                "url": "https://api.github.com/repos/andrejsstepanovs/smooth/releases/assets/1",
+                "browser_download_url": "https://github.com/andrejsstepanovs/smooth/releases/download/v0.3.0/smooth.exe",
             }],
         });
         change(&mut v);
@@ -192,14 +198,16 @@ mod tests {
         assert_eq!(answer(|v| v["assets"][0]["digest"] = Value::Null), None);
         assert_eq!(answer(|v| v["assets"][0]["digest"] = "sha256:12".into()), None);
         assert_eq!(answer(|v| v["assets"][0]["size"] = (1u64 << 40).into()), None);
-        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "https://github.com/fursonek/smooth-shell/releases/download/v0.3.0/smooth.exe".into()), None);
-        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "http://github.com/fursonek/smooth/releases/download/v0.3.0/smooth.exe".into()), None);
+        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "https://github.com/andrejsstepanovs/smooth-shell/releases/download/v0.3.0/smooth.exe".into()), None);
+        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "http://github.com/andrejsstepanovs/smooth/releases/download/v0.3.0/smooth.exe".into()), None);
         assert_eq!(read(r#"{"message": "Not Found"}"#), None);
     }
     #[test]
     fn told_once() {
         let mut m = Memory::default();
-        assert!(m.tell(Version(0, 3, 0)) && !m.tell(Version(0, 3, 0)) && !m.tell(Version(0, 2, 9)) && m.tell(Version(0, 3, 1)));
+        assert!(m.tell(Version(0, 3, 0), "a") && !m.tell(Version(0, 3, 0), "a") && !m.tell(Version(0, 2, 9), "a") && m.tell(Version(0, 3, 1), "b"));
+        // A new commit with the same version is news too, once.
+        assert!(m.tell(Version(0, 3, 1), "c") && !m.tell(Version(0, 3, 1), "c"));
     }
     #[test]
     fn after_an_update() {

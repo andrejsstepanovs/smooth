@@ -2193,20 +2193,34 @@ impl App {
         let asked = u.stage == Stage::Looking;
         u.stage = Stage::Rest;
         match a {
-            Answer::Newest(r) => (u.release, u.looked) = (Some(r), Some(util::local_now())),
-            Answer::Nothing => u.looked = Some(util::local_now()),
+            Answer::Newest { release, commit } => {
+                u.release = Some(release);
+                u.target = Some(commit);
+                u.looked = Some(util::local_now());
+            }
+            Answer::Nothing => {
+                u.release = None;
+                u.target = None;
+                u.looked = Some(util::local_now());
+            }
             Answer::Silence => {
                 if asked {
                     u.stage = Stage::Failed(tr("GitHub does not answer").into());
                 }
                 self.later(Tick::Update, 30 * 60_000);
             }
+            Answer::Error(e) => {
+                if asked {
+                    u.stage = Stage::Failed(e);
+                }
+                self.later(Tick::Update, 30 * 60_000);
+            }
         }
         self.dirty |= topic::UPDATE;
-        // Told once for each version, and not while somebody wants quiet. A later look tells it then.
-        let Some(v) = self.st.update.newer().map(|r| r.version) else { return };
+        // Told once for each version or commit, and not while somebody wants quiet. A later look tells it then.
+        let Some((v, commit)) = self.st.update.newer().map(|r| (r.version, self.st.update.target.clone().unwrap_or_default())) else { return };
         let looking = asked || matches!(self.panel(), Some(What::Update));
-        if (looking || !self.quiet() && !self.game) && self.memory.tell(v) {
+        if (looking || !self.quiet() && !self.game) && self.memory.tell(v, &commit) {
             let _ = store::save(&crate::update::memory_file(), &self.memory);
             if looking {
                 return;
