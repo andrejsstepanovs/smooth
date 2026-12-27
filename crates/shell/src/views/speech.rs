@@ -467,7 +467,7 @@ fn editor(ui: &mut Ui, mut a: Rect) {
     let bar = a.cut_top(38.0);
     ui.button(rect(bar.x, bar.y, 98.0, 32.0), Some(g::CHECK), tr("Save"), Kind::Primary, Act::SpeechSaveEdit);
     ui.button(rect(bar.x + 106.0, bar.y, 96.0, 32.0), None, tr("Cancel"), Kind::Normal, Act::SpeechCancelEdit);
-    ui.text(tr("Enter saves  |  Shift+Enter adds a line  |  Esc cancels"), rect(bar.x + 214.0, bar.y + 6.0, bar.w - 214.0, 22.0), 11.5, 400, c.faint);
+    ui.text(tr("Enter saves · Shift+Enter adds a line · Esc cancels"), rect(bar.x + 214.0, bar.y + 6.0, bar.w - 214.0, 22.0), 11.5, 400, c.faint);
     a.cut_top(8.0);
     ui.p.fill(a, 14.0, c.well);
     let inner = a.inset(14.0, 10.0);
