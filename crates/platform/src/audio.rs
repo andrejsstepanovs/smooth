@@ -36,6 +36,9 @@ pub struct Sound {
     /// Id of the default recording device; empty when there is none.
     pub mic: String,
     pub mics: Vec<Device>,
+    /// Volume of the default recording device, 0–1.
+    pub mic_volume: f32,
+    pub mic_muted: bool,
     pub sessions: Vec<Session>,
 }
 #[derive(Clone, Debug)]
@@ -48,6 +51,8 @@ pub enum Cmd {
     Device(String),
     /// Make this recording device the Windows default one.
     Mic(String),
+    /// Volume of the default recording device, 0–1.
+    MicVolume(f32),
     Session(String, f32),
     SessionMute(String, bool),
     /// Keep the per-app list fresh; only while someone is looking at it.
@@ -149,13 +154,11 @@ fn devices(e: &IMMDeviceEnumerator, flow: EDataFlow) -> Result<Vec<Device>> {
     }
 }
 
-/// Id of the default endpoint of one kind. Recording uses the same role order as the speech
+/// The default endpoint of one kind. Recording uses the same role order as the speech
 /// recorder, so the highlighted microphone is the one Windows itself would report as default.
-fn default_id(e: &IMMDeviceEnumerator, flow: EDataFlow) -> String {
-    unsafe {
-        let roles: &[ERole] = if flow == eCapture { &[eConsole, eCommunications, eMultimedia] } else { &[eMultimedia] };
-        roles.iter().find_map(|role| e.GetDefaultAudioEndpoint(flow, *role).ok().and_then(|d| d.GetId().ok()).map(take)).unwrap_or_default()
-    }
+fn default_endpoint(e: &IMMDeviceEnumerator, flow: EDataFlow) -> Option<IMMDevice> {
+    let roles: &[ERole] = if flow == eCapture { &[eConsole, eCommunications, eMultimedia] } else { &[eMultimedia] };
+    roles.iter().find_map(|role| unsafe { e.GetDefaultAudioEndpoint(flow, *role) }.ok())
 }
 
 /// Set the default endpoint for every role. Windows infers output or input from the device id.
@@ -258,16 +261,18 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
             Listener(Box::new(move || drop(own.send(Cmd::Refresh))))
         };
         let on_volume: IAudioEndpointVolumeCallback = refresh().into();
+        let on_mic_volume: IAudioEndpointVolumeCallback = refresh().into();
         let on_device: IMMNotificationClient = refresh().into();
         let _ = e.RegisterEndpointNotificationCallback(&on_device);
         let mut open: Option<(IMMDevice, IAudioEndpointVolume, String)> = None;
+        let mut open_mic: Option<(IMMDevice, IAudioEndpointVolume, String)> = None;
         let mut last = Sound::default();
         let mut watch = false;
         let mut next = Cmd::Refresh;
         // Taken from the queue, but not yet its turn.
         let mut kept = None;
         loop {
-            let current = e.GetDefaultAudioEndpoint(eRender, eMultimedia).ok();
+            let current = default_endpoint(&e, eRender);
             let id = current.as_ref().and_then(|d| d.GetId().ok()).map(take).unwrap_or_default();
             if open.as_ref().map_or("", |o| o.2.as_str()) != id {
                 if let Some(o) = open.take() {
@@ -277,6 +282,19 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                     if let Ok(v) = d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
                         let _ = v.RegisterControlChangeNotify(&on_volume);
                         open = Some((d, v, id.clone()));
+                    }
+                }
+            }
+            let mic_device = default_endpoint(&e, eCapture);
+            let mic_id = mic_device.as_ref().and_then(|d| d.GetId().ok()).map(take).unwrap_or_default();
+            if open_mic.as_ref().map_or("", |o| o.2.as_str()) != mic_id {
+                if let Some(o) = open_mic.take() {
+                    let _ = o.1.UnregisterControlChangeNotify(&on_mic_volume);
+                }
+                if let Some(d) = mic_device {
+                    if let Ok(v) = d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                        let _ = v.RegisterControlChangeNotify(&on_mic_volume);
+                        open_mic = Some((d, v, mic_id.clone()));
                     }
                 }
             }
@@ -310,6 +328,12 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                     _ => {}
                 }
             }
+            if let Some((_, v, _)) = &open_mic {
+                if let Cmd::MicVolume(x) = &next {
+                    let _ = v.SetMasterVolumeLevelScalar(x.clamp(0.0, 1.0), std::ptr::null());
+                    let _ = v.SetMute(*x <= 0.001, std::ptr::null());
+                }
+            }
             match &next {
                 Cmd::Device(id) | Cmd::Mic(id) => set_default(id),
                 Cmd::Watch(w) => watch = *w,
@@ -318,7 +342,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
             let mut now = Sound {
                 device: id,
                 devices: devices(&e, eRender).unwrap_or_default(),
-                mic: default_id(&e, eCapture),
+                mic: mic_id,
                 mics: devices(&e, eCapture).unwrap_or_default(),
                 ..Default::default()
             };
@@ -328,6 +352,10 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                 if watch {
                     now.sessions = sessions(d);
                 }
+            }
+            if let Some((_, v, _)) = &open_mic {
+                now.mic_volume = v.GetMasterVolumeLevelScalar().unwrap_or(0.0);
+                now.mic_muted = v.GetMute().is_ok_and(|m| m.as_bool());
             }
             if now != last {
                 last = now.clone();
@@ -345,7 +373,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
             while let Ok(c) = rx.try_recv() {
                 match (&next, &c) {
                     (_, Cmd::Refresh) => {}
-                    (Cmd::Refresh, _) | (Cmd::Volume(_), Cmd::Volume(_)) => next = c,
+                    (Cmd::Refresh, _) | (Cmd::Volume(_), Cmd::Volume(_)) | (Cmd::MicVolume(_), Cmd::MicVolume(_)) => next = c,
                     (Cmd::Session(a, _), Cmd::Session(b, _)) if a == b => next = c,
                     (Cmd::Step(a), Cmd::Step(b)) => next = Cmd::Step(a + b),
                     _ => {

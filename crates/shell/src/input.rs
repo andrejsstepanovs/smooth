@@ -529,6 +529,11 @@ impl App {
                 let _ = self.to.audio.send(audio::Cmd::Volume(v));
                 self.dirty |= topic::SOUND;
             }
+            Slide::MicVolume => {
+                (self.st.sound.mic_volume, self.st.sound.mic_muted) = (v, false);
+                let _ = self.to.audio.send(audio::Cmd::MicVolume(v));
+                self.dirty |= topic::SOUND;
+            }
             Slide::App(exe) => {
                 for x in self.st.sound.sessions.iter_mut().filter(|x| x.exe == *exe) {
                     x.volume = v;

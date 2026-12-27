@@ -38,6 +38,9 @@ pub(super) fn tray_icon(ui: &mut Ui, i: usize, q: Rect) {
 fn brightness(st: &State, ctx: Ctx) -> Option<&smooth_platform::power::Screen> {
     st.screens.iter().find(|s| s.monitor == ctx.monitor)
 }
+fn has_mic(st: &State) -> bool {
+    !st.sound.mic.is_empty() && st.sound.mics.iter().any(|d| d.id == st.sound.mic)
+}
 
 #[test]
 fn brightness_never_controls_a_different_screen() {
@@ -53,7 +56,7 @@ fn brightness_never_controls_a_different_screen() {
 pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
     let h = match q {
         Quick::Main => {
-            let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
+            let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32 + has_mic(st) as u8 as f32;
             let n = tray(st).len().div_ceil(TRAY_COLS) as f32;
             let tiles = if st.mixer { 152.0 } else { 66.0 };
             PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + tiles + if n > 0.0 { 28.0 + n * 42.0 + 8.0 } else { 0.0 } + 36.0
@@ -209,6 +212,11 @@ fn main(ui: &mut Ui, mut a: Rect) {
     let toggle = ui.icon_button(button, if st.mixer { g::UP } else { g::DOWN }, label, Act::Mixer);
     toggle.role = Role::Toggle(st.mixer);
     toggle.tip = Some(label.into());
+
+    if has_mic(st) {
+        ui.slider(a.cut_top(38.0), if st.sound.mic_muted { 0.0 } else { st.sound.mic_volume }, Some(g::MIC), tr("Microphone"), Slide::MicVolume);
+        a.cut_top(10.0);
+    }
 
     let mut tiles = a.cut_top(if st.mixer { 152.0 } else { 66.0 });
     if st.mixer {
@@ -504,5 +512,18 @@ mod tests {
         st.sound.sessions = vec![smooth_platform::audio::Session { exe: String::new(), volume: 0.5, muted: false, playing: true }; 10];
         assert_eq!(size(&st, ctx, Quick::Main).1, open);
         assert_eq!(session_height(&st), 560.0);
+    }
+
+    #[test]
+    fn microphone_slider_takes_a_row_only_with_a_microphone() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+        let without = size(&st, ctx, Quick::Main).1;
+        let dev = |id: &str| smooth_platform::audio::Device { id: id.into(), name: id.into(), headphones: false };
+        st.sound.mics.push(dev("m1"));
+        assert_eq!(size(&st, ctx, Quick::Main).1, without, "a listed but inactive microphone has no slider");
+        st.sound.mic = "m1".into();
+        assert_eq!(size(&st, ctx, Quick::Main).1 - without, 48.0);
     }
 }

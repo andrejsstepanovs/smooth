@@ -149,6 +149,7 @@ pub enum Field {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Slide {
     Volume,
+    MicVolume,
     Brightness(isize),
     App(String),
     Seek,

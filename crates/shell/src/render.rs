@@ -592,6 +592,8 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         devices: vec![dev("a", "Headphones", true), dev("b", "Desk speakers", false)],
         mic: "m1".into(),
         mics: vec![dev("m1", "Microphone (Samson Q2U)", false), dev("m2", "Headset (EarPods)", false)],
+        mic_volume: 0.55,
+        mic_muted: false,
         sessions: vec![ses(r"C:\Windows\explorer.exe", 0.8, false), ses(r"C:\Windows\notepad.exe", 0.4, true), ses("", 0.5, false)],
     };
     let wifi = |s: &str, signal, secure, known, connected| os::net::Wifi { ssid: s.into(), signal, secure, known, connected, profile: String::new() };
