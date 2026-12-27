@@ -3,6 +3,17 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.6.1
+
+### New
+
+- Updates come from the fork's `main`: Smooth fetches the repository, pulls, builds locally and restarts with the new build. Nothing needs to be tagged or uploaded.
+- `smooth.exe --update` does the same pull, local build and restart from a terminal.
+
+### Better
+
+- The Update panel lists the commits waiting on `main`, with a link to compare them on GitHub.
+
 ## 0.6.0
 
 ### New
