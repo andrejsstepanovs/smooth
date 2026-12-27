@@ -194,6 +194,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Quick(Quick::Main)
         }
         "sound" => What::Quick(Quick::Sound),
+        "mic" | "microphone" => What::Quick(Quick::Mic),
         "power" => What::Quick(Quick::Power),
         "weather" => What::Weather,
         "menu" => What::Menu(Menu::App("Notes".into())),
@@ -580,6 +581,8 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         muted: false,
         device: "a".into(),
         devices: vec![dev("a", "Headphones", true), dev("b", "Desk speakers", false)],
+        mic: "m1".into(),
+        mics: vec![dev("m1", "Microphone (Samson Q2U)", false), dev("m2", "Headset (EarPods)", false)],
         sessions: vec![ses(r"C:\Windows\explorer.exe", 0.8, false), ses(r"C:\Windows\notepad.exe", 0.4, true), ses("", 0.5, false)],
     };
     let wifi = |s: &str, signal, secure, known, connected| os::net::Wifi { ssid: s.into(), signal, secure, known, connected, profile: String::new() };

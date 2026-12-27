@@ -382,6 +382,20 @@ impl App {
                 let _ = self.to.audio.send(audio::Cmd::Device(id));
                 self.dirty |= topic::SOUND;
             }
+            Act::Input(id) => {
+                let name = self.st.sound.mics.iter().find(|d| d.id == id).map(|d| d.name.clone()).unwrap_or_default();
+                self.st.sound.mic.clone_from(&id);
+                let _ = self.to.audio.send(audio::Cmd::Mic(id));
+                if !name.is_empty() {
+                    self.st.stt_windows_default = name.clone();
+                    // A manual override in Speech options would otherwise keep recording from the
+                    // old microphone; point it at the one just chosen.
+                    if !self.st.cfg.stt.use_windows_default {
+                        self.set(|c| c.stt.device = name);
+                    }
+                }
+                self.dirty |= topic::SOUND | topic::STT;
+            }
             Act::Mixer => {
                 self.st.mixer ^= true;
                 let _ = self.to.audio.send(audio::Cmd::Watch(self.st.mixer));

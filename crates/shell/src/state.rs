@@ -72,6 +72,7 @@ pub enum Quick {
     Wifi,
     Bluetooth,
     Sound,
+    Mic,
     Power,
 }
 
@@ -225,6 +226,8 @@ pub enum Act {
     Connect(String, bool),
     Disconnect,
     Output(String),
+    /// Make this recording device the Windows default microphone.
+    Input(String),
     Mixer,
     Mute,
     MuteApp(String, bool),

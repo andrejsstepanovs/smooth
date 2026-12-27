@@ -33,6 +33,9 @@ pub struct Sound {
     /// Id of the output in use; empty when there is none.
     pub device: String,
     pub devices: Vec<Device>,
+    /// Id of the default recording device; empty when there is none.
+    pub mic: String,
+    pub mics: Vec<Device>,
     pub sessions: Vec<Session>,
 }
 #[derive(Clone, Debug)]
@@ -43,6 +46,8 @@ pub enum Cmd {
     Step(i32),
     ToggleMute,
     Device(String),
+    /// Make this recording device the Windows default one.
+    Mic(String),
     Session(String, f32),
     SessionMute(String, bool),
     /// Keep the per-app list fresh; only while someone is looking at it.
@@ -79,9 +84,11 @@ impl IMMNotificationClient_Impl for Listener_Impl {
         Ok(())
     }
     fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
+        let _ = self.0.send(Cmd::Refresh);
         Ok(())
     }
     fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
+        let _ = self.0.send(Cmd::Refresh);
         Ok(())
     }
     fn OnDefaultDeviceChanged(&self, _: EDataFlow, _: ERole, _: &PCWSTR) -> Result<()> {
@@ -96,9 +103,9 @@ impl IMMNotificationClient_Impl for Listener_Impl {
 fn enumerator() -> Result<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
 }
-fn devices(e: &IMMDeviceEnumerator) -> Result<Vec<Device>> {
+fn devices(e: &IMMDeviceEnumerator, flow: EDataFlow) -> Result<Vec<Device>> {
     unsafe {
-        let c = e.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        let c = e.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
         let mut out = vec![];
         for i in 0..c.GetCount()? {
             let d = c.Item(i)?;
@@ -108,6 +115,27 @@ fn devices(e: &IMMDeviceEnumerator) -> Result<Vec<Device>> {
             out.push(Device { id: take(d.GetId()?), name: p.GetValue(&key)?.to_string(), headphones: matches!(form as i32, 3 | 5) });
         }
         Ok(out)
+    }
+}
+
+/// Id of the default endpoint of one kind. Recording uses the same role order as the speech
+/// recorder, so the highlighted microphone is the one Windows itself would report as default.
+fn default_id(e: &IMMDeviceEnumerator, flow: EDataFlow) -> String {
+    unsafe {
+        let roles: &[ERole] = if flow == eCapture { &[eConsole, eCommunications, eMultimedia] } else { &[eMultimedia] };
+        roles.iter().find_map(|role| e.GetDefaultAudioEndpoint(flow, *role).ok().and_then(|d| d.GetId().ok()).map(take)).unwrap_or_default()
+    }
+}
+
+/// Set the default endpoint for every role. Windows infers output or input from the device id.
+fn set_default(id: &str) {
+    unsafe {
+        if let Ok(p) = CoCreateInstance::<_, IPolicyConfig>(&POLICY, None, CLSCTX_ALL) {
+            let id = HSTRING::from(id);
+            for role in [eConsole, eMultimedia, eCommunications] {
+                let _ = p.SetDefaultEndpoint(PCWSTR(id.as_ptr()), role).ok();
+            }
+        }
     }
 }
 
@@ -207,18 +235,17 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                 }
             }
             match &next {
-                Cmd::Device(id) => {
-                    if let Ok(p) = CoCreateInstance::<_, IPolicyConfig>(&POLICY, None, CLSCTX_ALL) {
-                        let id = HSTRING::from(id);
-                        for role in [eConsole, eMultimedia, eCommunications] {
-                            let _ = p.SetDefaultEndpoint(PCWSTR(id.as_ptr()), role).ok();
-                        }
-                    }
-                }
+                Cmd::Device(id) | Cmd::Mic(id) => set_default(id),
                 Cmd::Watch(w) => watch = *w,
                 _ => {}
             }
-            let mut now = Sound { device: id, devices: devices(&e).unwrap_or_default(), ..Default::default() };
+            let mut now = Sound {
+                device: id,
+                devices: devices(&e, eRender).unwrap_or_default(),
+                mic: default_id(&e, eCapture),
+                mics: devices(&e, eCapture).unwrap_or_default(),
+                ..Default::default()
+            };
             if let Some((d, v, _)) = &open {
                 now.volume = v.GetMasterVolumeLevelScalar().unwrap_or(0.0);
                 now.muted = v.GetMute().is_ok_and(|m| m.as_bool());
