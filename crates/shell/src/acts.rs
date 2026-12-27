@@ -616,18 +616,20 @@ impl App {
             tray::click(&t, c, x, y, RECT { left, top, right, bottom });
         }
     }
-    /// Left click on the microphone island. Idle starts recording and opens the small live panel;
-    /// recording stops and shows the progress bar in that same panel; a running transcription or
-    /// finished result just brings the small panel back. Right click opens the full panel separately.
+    /// Left click on the microphone island or a "New recording" button. No live capture means a
+    /// new recording starts — even while an earlier transcription or queue is still running. A
+    /// live capture stops and its audio joins the queue (or starts transcribing when it is empty).
+    /// Right click opens the full panel separately.
     fn speech_mic(&mut self, at: At) {
-        use smooth_stt::Phase;
-        let phase = self.stt_engine.status().phase;
-        match phase {
-            Phase::Starting | Phase::Recording => {
+        use smooth_stt::LivePhase;
+        let live = self.stt_engine.status().live.phase;
+        match live {
+            LivePhase::Starting | LivePhase::Recording => {
                 self.stt_engine.stop();
             }
-            Phase::Stopping | Phase::Transcribing => {}
-            _ => {
+            // Finalizing is brief but a click here means "start the next one"; the command is
+            // handled right after the current stop completes.
+            LivePhase::Stopping | LivePhase::Idle => {
                 self.st.stt_notice.clear();
                 self.st.stt_editor = None;
                 let model = self.st.cfg.stt.model.clone();

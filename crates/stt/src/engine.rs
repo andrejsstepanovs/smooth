@@ -1,7 +1,11 @@
 //! The speech-to-text worker. All blocking work—FFmpeg, SQLite, WinHTTP, clipboard—happens here
 //! or on short worker threads; the interface only reads a snapshot and sends commands.
+//!
+//! Recording and transcription are decoupled: one live recorder may run while one transcription
+//! is in flight and a FIFO of finished recordings waits its turn. A finished job copies its text to
+//! the clipboard before the next queued job is started, so transcripts never overlap on the
+//! clipboard or swap out of order.
 use crate::client;
-use crate::model::Fit;
 use crate::recorder::{self, Recorder};
 use crate::store::{Entry, Store};
 use smooth_core::config::Stt;
@@ -16,6 +20,7 @@ use std::time::{Duration, Instant};
 const METER_BARS: usize = 36;
 const HISTORY_LIMIT: i64 = 200;
 
+/// The aggregate state shown in the bar and the small panel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
     #[default]
@@ -32,10 +37,84 @@ impl Phase {
     }
 }
 
+/// State of the live microphone capture, independent of any transcription in progress.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LivePhase {
+    #[default]
+    Idle,
+    Starting,
+    Recording,
+    Stopping,
+}
+impl LivePhase {
+    pub fn active(self) -> bool {
+        !matches!(self, LivePhase::Idle)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveStatus {
+    pub phase: LivePhase,
+    pub paused: bool,
+    pub elapsed_ms: u64,
+    pub peak: i32,
+    pub levels: Vec<u8>,
+    pub audio_detect: bool,
+    pub mic_warn: bool,
+    pub device: String,
+    pub device_note: String,
+    pub model: String,
+}
+
+/// The transcription currently talking to LiteLLM.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct JobStatus {
+    pub rec_id: i64,
+    pub model: String,
+    pub audio_ms: i64,
+    pub elapsed_ms: u64,
+    pub est_ms: i64,
+    pub est_ok: bool,
+    pub est_desc: String,
+}
+
+/// A stopped recording waiting for its turn to be transcribed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QueuedStatus {
+    pub rec_id: i64,
+    pub audio_ms: i64,
+    pub model: String,
+}
+
+/// The most recent completed transcription, exposed separately while another capture is live so
+/// its completion can be shown as a small strip instead of replacing the recorder view.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DoneStatus {
+    pub copied: bool,
+    pub empty: bool,
+    pub error: String,
+    pub text: String,
+}
+
 /// Everything the panel needs to draw. No secrets.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
+    /// Aggregate phase: live capture wins, then the active transcription, then the last result.
     pub phase: Phase,
+    /// Live microphone capture snapshot; exists even while a transcription is running.
+    pub live: LiveStatus,
+    /// Current transcription job, if any.
+    pub job: Option<JobStatus>,
+    /// Stopped recordings waiting behind the active job, oldest first.
+    pub queue: Vec<QueuedStatus>,
+    /// Most recent completed transcription; while a capture is live the panel shows this as a
+    /// compact bottom strip instead of opening a full result screen over the recorder.
+    pub last_done: Option<DoneStatus>,
+    /// Increments whenever a transcription job finishes (success, empty or failure).
+    pub finished: u64,
+
+    // Aggregate fields kept for the bar and the plain result view. When a live recording is
+    // running they belong to that recording; otherwise to the active job or the last result.
     pub paused: bool,
     pub elapsed_ms: u64,
     pub peak: i32,
@@ -67,8 +146,10 @@ pub struct Status {
 pub enum Event {
     History { failed: bool, entries: Vec<Entry> },
     Devices { devices: Vec<String>, error: String },
-    Chart { model: String, points: Vec<(i64, i64)>, fit: Fit },
+    Chart { model: String, points: Vec<(i64, i64)>, fit: crate::model::Fit },
     Notice(String),
+    /// A transcription finished. The app uses this for the pill notification.
+    Done { copied: bool, empty: bool, error: String, text: String, queued: usize },
 }
 
 pub enum Cmd {
@@ -121,7 +202,12 @@ impl Engine {
     pub fn record(&self, model: &str, device: &str) {
         // Make the request visible to the UI immediately. The worker publishes the real state
         // a moment later; without this first poll could still see Idle and stop polling.
+        // A transcription job and the queue are left alone: recording can run alongside them.
         if let Ok(mut s) = self.status.lock() {
+            if s.live.phase != LivePhase::Idle && s.live.phase != LivePhase::Stopping {
+                return;
+            }
+            s.live.phase = LivePhase::Starting;
             s.phase = Phase::Starting;
             s.paused = false;
             s.elapsed_ms = 0;
@@ -132,42 +218,79 @@ impl Engine {
             s.empty = false;
             s.copied = false;
             s.retryable = false;
+            s.actual_ms = 0;
             s.audio_detect = false;
             s.mic_warn = false;
+            s.audio_ms = 0;
+            s.rec_id = 0;
+            s.est_ms = 0;
+            s.est_ok = false;
+            s.est_desc.clear();
             s.model = model.to_string();
             s.device.clear();
             s.device_note.clear();
         }
         self.send(Cmd::Record { model: model.into(), device: device.into() })
     }
-    pub fn stop(&self) { self.send(Cmd::Stop) }
-    pub fn cancel(&self) { self.send(Cmd::Cancel) }
-    pub fn pause(&self) { self.send(Cmd::Pause) }
+    pub fn stop(&self) {
+        self.send(Cmd::Stop)
+    }
+    pub fn cancel(&self) {
+        self.send(Cmd::Cancel)
+    }
+    pub fn pause(&self) {
+        self.send(Cmd::Pause)
+    }
     pub fn retry(&self, id: i64) {
+        // Optimistic only when this retry starts immediately; if a job or recording is busy it
+        // joins the queue and must not hide the live panel.
         if let Ok(mut s) = self.status.lock() {
-            s.phase = Phase::Transcribing;
-            s.paused = false;
-            s.elapsed_ms = 0;
-            s.peak = 0;
-            s.levels.clear();
-            s.error.clear();
-            s.text.clear();
-            s.empty = false;
-            s.copied = false;
-            s.retryable = false;
-            s.rec_id = id;
-            s.actual_ms = 0;
+            if s.live.phase == LivePhase::Idle && s.job.is_none() {
+                s.phase = Phase::Transcribing;
+                s.job = Some(JobStatus { rec_id: id, ..Default::default() });
+                s.paused = false;
+                s.elapsed_ms = 0;
+                s.peak = 0;
+                s.levels.clear();
+                s.error.clear();
+                s.text.clear();
+                s.empty = false;
+                s.copied = false;
+                s.retryable = false;
+                s.rec_id = id;
+                s.actual_ms = 0;
+                s.audio_ms = 0;
+                s.est_ms = 0;
+                s.est_ok = false;
+                s.est_desc.clear();
+            }
         }
         self.send(Cmd::Retry(id))
     }
-    pub fn history(&self, failed: bool) { self.send(Cmd::History(failed)) }
-    pub fn devices(&self) { self.send(Cmd::Devices) }
-    pub fn edit(&self, id: i64, text: String) { self.send(Cmd::Edit(id, text)) }
-    pub fn delete(&self, id: i64) { self.send(Cmd::Delete(id)) }
-    pub fn clear_failed(&self) { self.send(Cmd::ClearFailed) }
-    pub fn chart(&self, model: &str) { self.send(Cmd::Chart(model.into())) }
-    pub fn configure(&self, s: Stt) { self.send(Cmd::Configure(s)) }
-    pub fn check_health(&self) { self.send(Cmd::CheckHealth) }
+    pub fn history(&self, failed: bool) {
+        self.send(Cmd::History(failed))
+    }
+    pub fn devices(&self) {
+        self.send(Cmd::Devices)
+    }
+    pub fn edit(&self, id: i64, text: String) {
+        self.send(Cmd::Edit(id, text))
+    }
+    pub fn delete(&self, id: i64) {
+        self.send(Cmd::Delete(id))
+    }
+    pub fn clear_failed(&self) {
+        self.send(Cmd::ClearFailed)
+    }
+    pub fn chart(&self, model: &str) {
+        self.send(Cmd::Chart(model.into()))
+    }
+    pub fn configure(&self, s: Stt) {
+        self.send(Cmd::Configure(s))
+    }
+    pub fn check_health(&self) {
+        self.send(Cmd::CheckHealth)
+    }
 }
 impl Drop for Engine {
     fn drop(&mut self) {
@@ -176,6 +299,73 @@ impl Drop for Engine {
             let _ = j.join();
         }
     }
+}
+
+struct Live {
+    phase: LivePhase,
+    model: String,
+    device_req: String,
+    wav: String,
+    started: Instant,
+    paused: bool,
+    paused_at: Option<Instant>,
+    paused_total: Duration,
+    audio_detect: bool,
+    fallback_tried: bool,
+    levels: VecDeque<u8>,
+    peak: i32,
+    device: String,
+    device_note: String,
+}
+impl Default for Live {
+    fn default() -> Self {
+        Self {
+            phase: LivePhase::Idle,
+            model: String::new(),
+            device_req: String::new(),
+            wav: String::new(),
+            started: Instant::now(),
+            paused: false,
+            paused_at: None,
+            paused_total: Duration::ZERO,
+            audio_detect: false,
+            fallback_tried: false,
+            levels: VecDeque::new(),
+            peak: 0,
+            device: String::new(),
+            device_note: String::new(),
+        }
+    }
+}
+
+struct Job {
+    rec_id: i64,
+    wav: String,
+    model: String,
+    audio_ms: i64,
+    started: Instant,
+    est_ms: i64,
+    est_ok: bool,
+    est_desc: String,
+}
+
+struct Queued {
+    rec_id: i64,
+    wav: String,
+    model: String,
+    audio_ms: i64,
+}
+
+struct Done {
+    rec_id: i64,
+    audio_ms: i64,
+    text: String,
+    error: String,
+    empty: bool,
+    copied: bool,
+    retryable: bool,
+    actual_ms: i64,
+    model: String,
 }
 
 struct Actor {
@@ -187,18 +377,11 @@ struct Actor {
     st: Status,
     store: Option<Store>,
     recorder: Option<Recorder>,
-    /// The requested microphone, kept so a fallback never sticks to the next recording.
-    device_req: String,
-    model: String,
-    wav: String,
-    started: Instant,
-    transcribe_started: Option<Instant>,
-    paused_at: Option<Instant>,
-    paused_total: Duration,
-    audio_detect: bool,
-    fallback_tried: bool,
-    levels: VecDeque<u8>,
-    fit: Fit,
+    live: Live,
+    job: Option<Job>,
+    queue: VecDeque<Queued>,
+    last: Option<Done>,
+    finished: u64,
 }
 
 impl Actor {
@@ -212,21 +395,13 @@ impl Actor {
             st: Status::default(),
             store: None,
             recorder: None,
-            device_req: String::new(),
-            model: String::new(),
-            wav: String::new(),
-            started: Instant::now(),
-            transcribe_started: None,
-            paused_at: None,
-            paused_total: Duration::ZERO,
-            audio_detect: false,
-            fallback_tried: false,
-            levels: VecDeque::new(),
-            fit: Fit::default(),
+            live: Live::default(),
+            job: None,
+            queue: VecDeque::new(),
+            last: None,
+            finished: 0,
         };
         a.open_store();
-        a.st.model = a.settings.model.clone();
-        a.st.db_path = a.settings.database().to_string_lossy().into_owned();
         a.publish();
         if !a.settings.api_key.is_empty() || !a.settings.proxy_url.is_empty() {
             a.spawn_health();
@@ -249,55 +424,141 @@ impl Actor {
         }
     }
 
-    fn publish(&mut self) {
-        match self.st.phase {
-            Phase::Starting | Phase::Recording => {
-                self.st.elapsed_ms = self.rec_elapsed().as_millis() as u64;
-                self.st.levels = self.levels.iter().copied().collect();
-                self.st.mic_warn = self.st.phase == Phase::Recording && !self.audio_detect && self.rec_elapsed() > recorder::MIC_WARN;
+    /// Build the public snapshot from the separate live, job, queue and result states.
+    fn sync(&mut self) {
+        let live_elapsed = if matches!(self.live.phase, LivePhase::Starting | LivePhase::Recording) { self.live_elapsed().as_millis() as u64 } else { 0 };
+        let mic_warn = self.live.phase == LivePhase::Recording && !self.live.audio_detect && self.live_elapsed() > recorder::MIC_WARN;
+        self.st.live = LiveStatus {
+            phase: self.live.phase,
+            paused: self.live.phase == LivePhase::Recording && self.live.paused,
+            elapsed_ms: live_elapsed,
+            peak: self.live.peak,
+            levels: self.live.levels.iter().copied().collect(),
+            audio_detect: self.live.audio_detect,
+            mic_warn,
+            device: self.live.device.clone(),
+            device_note: self.live.device_note.clone(),
+            model: self.live.model.clone(),
+        };
+        self.st.job = self.job.as_ref().map(|j| JobStatus {
+            rec_id: j.rec_id,
+            model: j.model.clone(),
+            audio_ms: j.audio_ms,
+            elapsed_ms: j.started.elapsed().as_millis() as u64,
+            est_ms: j.est_ms,
+            est_ok: j.est_ok,
+            est_desc: j.est_desc.clone(),
+        });
+        self.st.queue = self.queue.iter().map(|q| QueuedStatus { rec_id: q.rec_id, audio_ms: q.audio_ms, model: q.model.clone() }).collect();
+        self.st.last_done = self.last.as_ref().map(|d| DoneStatus { copied: d.copied, empty: d.empty, error: d.error.clone(), text: d.text.clone() });
+        self.st.finished = self.finished;
+
+        let live_on = self.live.phase.active();
+        let job_on = self.st.job.is_some();
+        self.st.phase = match self.live.phase {
+            LivePhase::Starting => Phase::Starting,
+            LivePhase::Recording => Phase::Recording,
+            LivePhase::Stopping => Phase::Stopping,
+            LivePhase::Idle if job_on => Phase::Transcribing,
+            LivePhase::Idle if self.last.is_some() => Phase::Result,
+            LivePhase::Idle => Phase::Idle,
+        };
+
+        if live_on {
+            let l = self.st.live.clone();
+            self.st.paused = l.paused;
+            self.st.elapsed_ms = l.elapsed_ms;
+            self.st.peak = l.peak;
+            self.st.levels = l.levels;
+            self.st.audio_detect = l.audio_detect;
+            self.st.mic_warn = l.mic_warn;
+            self.st.device = l.device;
+            self.st.device_note = l.device_note;
+            self.st.model = if l.model.is_empty() { self.settings.model.clone() } else { l.model };
+            // Result-specific fields only describe a finished job when no capture is running.
+            self.st.text.clear();
+            self.st.error.clear();
+            self.st.empty = false;
+            self.st.copied = false;
+            self.st.retryable = false;
+            self.st.actual_ms = 0;
+            self.st.audio_ms = 0;
+            self.st.rec_id = 0;
+            self.st.est_ms = 0;
+            self.st.est_ok = false;
+            self.st.est_desc.clear();
+        } else {
+            self.st.paused = false;
+            self.st.peak = 0;
+            self.st.levels.clear();
+            self.st.audio_detect = false;
+            self.st.mic_warn = false;
+            self.st.device.clear();
+            self.st.device_note.clear();
+            if let Some(j) = self.st.job.clone() {
+                self.st.elapsed_ms = j.elapsed_ms;
+                self.st.audio_ms = j.audio_ms;
+                self.st.rec_id = j.rec_id;
+                self.st.est_ms = j.est_ms;
+                self.st.est_ok = j.est_ok;
+                self.st.est_desc = j.est_desc;
+                self.st.model = j.model;
+                self.st.text.clear();
+                self.st.error.clear();
+                self.st.empty = false;
+                self.st.copied = false;
+                self.st.retryable = false;
+                self.st.actual_ms = 0;
+            } else if let Some(d) = self.last.as_ref() {
+                self.st.elapsed_ms = 0;
+                self.st.audio_ms = d.audio_ms;
+                self.st.rec_id = d.rec_id;
+                self.st.est_ms = 0;
+                self.st.est_ok = false;
+                self.st.est_desc.clear();
+                self.st.text = d.text.clone();
+                self.st.error = d.error.clone();
+                self.st.empty = d.empty;
+                self.st.copied = d.copied;
+                self.st.retryable = d.retryable;
+                self.st.actual_ms = d.actual_ms;
+                self.st.model = if d.model.is_empty() { self.settings.model.clone() } else { d.model.clone() };
+            } else {
+                self.st.elapsed_ms = 0;
+                self.st.audio_ms = 0;
+                self.st.rec_id = 0;
+                self.st.est_ms = 0;
+                self.st.est_ok = false;
+                self.st.est_desc.clear();
+                self.st.text.clear();
+                self.st.error.clear();
+                self.st.empty = false;
+                self.st.copied = false;
+                self.st.retryable = false;
+                self.st.actual_ms = 0;
+                self.st.model = self.settings.model.clone();
             }
-            Phase::Transcribing => {
-                self.st.elapsed_ms = self.transcribe_started.map_or(0, |t| t.elapsed().as_millis() as u64);
-                self.st.levels.clear();
-            }
-            _ => {}
         }
+    }
+
+    fn publish(&mut self) {
+        self.sync();
         if let Ok(mut s) = self.shared.lock() {
             *s = self.st.clone();
         }
     }
 
-    fn rec_elapsed(&self) -> Duration {
-        let mut d = self.started.elapsed().saturating_sub(self.paused_total);
-        if let Some(at) = self.paused_at {
+    fn live_elapsed(&self) -> Duration {
+        let mut d = self.live.started.elapsed().saturating_sub(self.live.paused_total);
+        if let Some(at) = self.live.paused_at {
             d = d.saturating_sub(at.elapsed());
         }
         d
     }
 
-    fn reset_cycle(&mut self) {
-        self.levels.clear();
-        self.fit = Fit::default();
-        self.audio_detect = false;
-        self.paused_at = None;
-        self.paused_total = Duration::ZERO;
-        self.transcribe_started = None;
-        self.st = Status {
-            health_ok: self.st.health_ok,
-            health_checked: self.st.health_checked,
-            health_detail: self.st.health_detail.clone(),
-            db_path: self.st.db_path.clone(),
-            db_ok: self.st.db_ok,
-            model: self.model.clone(),
-            device: String::new(),
-            device_note: String::new(),
-            ..Default::default()
-        };
-    }
-
     fn run(mut self, rx: Receiver<Work>) {
         loop {
-            let active = self.st.phase.busy();
+            let active = self.live.phase.active() || self.job.is_some() || !self.queue.is_empty();
             let msg = if active {
                 match rx.recv_timeout(Duration::from_millis(40)) {
                     Ok(w) => Some(w),
@@ -328,12 +589,12 @@ impl Actor {
                 }
                 None => {}
             }
-            if self.st.phase.busy() {
+            if matches!(self.live.phase, LivePhase::Starting | LivePhase::Recording) {
                 self.check_recorder();
             }
             self.publish();
         }
-        // Leaving: never leave FFmpeg or its temporary WAV behind.
+        // Leaving: never leave the live recording running or its temporary WAV behind.
         if let Some(mut r) = self.recorder.take() {
             r.cancel();
         }
@@ -383,6 +644,7 @@ impl Actor {
                 }
             }
             Cmd::Delete(id) => {
+                self.queue.retain(|q| q.rec_id != id);
                 if let Some(s) = &self.store {
                     if let Some(e) = s.get(id) {
                         if !self.owns_wav(&e.path) {
@@ -417,9 +679,6 @@ impl Actor {
                 if old_db != new_db {
                     self.open_store();
                 }
-                if self.st.phase == Phase::Idle || self.st.phase == Phase::Result {
-                    self.st.model = self.settings.model.clone();
-                }
                 if health_changed {
                     self.st.health_checked = false;
                     self.st.health_ok = false;
@@ -448,10 +707,9 @@ impl Actor {
     }
 
     fn record(&mut self, model: String, device: String) {
-        if self.st.phase.busy() {
+        if self.live.phase != LivePhase::Idle {
             return;
         }
-        self.reset_cycle();
         let model = if model.trim().is_empty() { self.settings.model.trim().to_string() } else { model.trim().to_string() };
         let explicit = !device.trim().is_empty();
         let requested = if explicit {
@@ -461,10 +719,12 @@ impl Actor {
         } else {
             self.settings.device.trim().to_string()
         };
-        self.model = model;
-        self.device_req = requested.clone();
-        self.st.model = self.model.clone();
-        self.st.device_note.clear();
+        self.live = Live::default();
+        self.live.model = model.clone();
+        self.live.device_req = requested.clone();
+        // A new recording starts a new visible cycle; the previous result screen goes away. Any
+        // active transcription and queue stay untouched.
+        self.last = None;
         let devices = self.available_devices();
         let (used, note) = if !explicit && self.settings.use_windows_default {
             // Ask Windows for its default capture endpoint every time recording starts, so a
@@ -480,76 +740,79 @@ impl Actor {
             } else {
                 "No microphone selected. Choose one in Speech options.".into()
             };
-            return self.fail_cycle(why, false);
+            return self.fail_live(why, false);
         }
         match Recorder::start(&self.settings.ffmpeg, &used) {
             Ok(r) => {
+                self.live.wav = r.path.to_string_lossy().into_owned();
                 self.recorder = Some(r);
-                self.wav = self.recorder.as_ref().unwrap().path.to_string_lossy().into_owned();
-                self.started = Instant::now();
-                self.transcribe_started = None;
-                self.paused_at = None;
-                self.paused_total = Duration::ZERO;
-                self.audio_detect = false;
-                self.fallback_tried = false;
-                self.st.phase = Phase::Starting;
-                self.st.device = used;
-                self.st.device_note = note;
-                self.st.rec_id = 0;
+                self.live.started = Instant::now();
+                self.live.phase = LivePhase::Starting;
+                self.live.device = used;
+                self.live.device_note = note;
             }
-            Err(e) => self.fail_cycle(e, false),
+            Err(e) => self.fail_live(e, false),
         }
     }
 
-    fn fail_cycle(&mut self, why: String, retryable: bool) {
-        self.st.phase = Phase::Result;
-        self.st.paused = false;
-        self.st.error = why;
-        self.st.text.clear();
-        self.st.empty = false;
-        self.st.copied = false;
-        self.st.actual_ms = 0;
-        self.st.retryable = retryable;
-        self.st.levels.clear();
-        self.st.mic_warn = false;
-        self.st.paused = false;
+    /// The live recorder failed or was rejected. If a transcription is still running in the
+    /// background, keep it going and use the notification channel instead of replacing its view.
+    fn fail_live(&mut self, why: String, retryable: bool) {
+        self.recorder = None;
+        let model = self.live.model.clone();
+        self.live = Live::default();
+        if self.job.is_none() && self.queue.is_empty() {
+            self.last = Some(Done {
+                rec_id: 0,
+                audio_ms: 0,
+                text: String::new(),
+                error: why,
+                empty: false,
+                copied: false,
+                retryable,
+                actual_ms: 0,
+                model,
+            });
+        } else {
+            self.post(Event::Done { copied: false, empty: false, error: why, text: String::new(), queued: self.queue.len() });
+        }
     }
 
     fn fail_start(&mut self, cause: String) {
-        if self.st.phase != Phase::Starting && self.st.phase != Phase::Recording {
+        if self.live.phase != LivePhase::Starting && self.live.phase != LivePhase::Recording {
             return;
         }
-        let failed = self.st.device.clone();
-        if self.st.phase == Phase::Starting && !self.fallback_tried {
+        let failed = self.live.device.clone();
+        if self.live.phase == LivePhase::Starting && !self.live.fallback_tried {
             let devices = self.available_devices();
             if let Some(alt) = recorder::fallback_device(&failed, &devices, &self.settings.fallback_devices) {
-                self.fallback_tried = true;
+                self.live.fallback_tried = true;
                 if let Some(r) = &mut self.recorder {
                     r.cancel();
                 }
                 self.recorder = None;
                 match Recorder::start(&self.settings.ffmpeg, &alt) {
                     Ok(r) => {
-                        self.wav = r.path.to_string_lossy().into_owned();
+                        self.live.wav = r.path.to_string_lossy().into_owned();
                         self.recorder = Some(r);
-                        self.started = Instant::now();
-                        self.paused_at = None;
-                        self.paused_total = Duration::ZERO;
-                        self.st.phase = Phase::Starting;
-                        self.st.device = alt.clone();
-                        self.st.device_note = format!("\"{failed}\" failed ({}); using \"{alt}\"", cause.lines().next().unwrap_or(""));
-                        self.st.error.clear();
+                        self.live.started = Instant::now();
+                        self.live.paused_at = None;
+                        self.live.paused_total = Duration::ZERO;
+                        self.live.phase = LivePhase::Starting;
+                        self.live.device = alt.clone();
+                        self.live.device_note = format!("\"{failed}\" failed ({}); using \"{alt}\"", cause.lines().next().unwrap_or(""));
+                        self.live.audio_detect = false;
                         return;
                     }
                     Err(e) => {
-                        self.wav.clear();
-                        return self.fail_cycle(format!("{e} (after \"{failed}\" failed: {cause})"), false);
+                        self.live.wav.clear();
+                        return self.fail_live(format!("{e} (after \"{failed}\" failed: {cause})"), false);
                     }
                 }
             }
         }
         // Mid-recording death can still yield a usable partial WAV.
-        let keep = if self.st.phase == Phase::Recording && !self.wav.is_empty() && std::fs::metadata(&self.wav).is_ok_and(|m| m.len() >= 1000) {
+        let keep = if self.live.phase == LivePhase::Recording && !self.live.wav.is_empty() && std::fs::metadata(&self.live.wav).is_ok_and(|m| m.len() >= 1000) {
             if let Some(r) = &mut self.recorder {
                 r.stop();
             }
@@ -558,71 +821,69 @@ impl Actor {
             if let Some(r) = &mut self.recorder {
                 r.cancel();
             }
-            self.wav.clear();
+            self.live.wav.clear();
             false
         };
         self.recorder = None;
-        self.fail_cycle(cause, keep);
+        self.fail_live(cause, keep);
     }
 
     fn check_recorder(&mut self) {
-        match self.st.phase {
-            Phase::Starting => {
-                let Some(r) = &mut self.recorder else { return self.fail_cycle("microphone did not start".into(), false) };
+        match self.live.phase {
+            LivePhase::Starting => {
+                let Some(r) = &mut self.recorder else { return self.fail_live("microphone did not start".into(), false) };
                 if r.exited() {
                     // Some devices deliver a short burst and exit; only a real amount of audio counts.
                     if r.bytes() > recorder::READY_BYTES {
-                        self.st.phase = Phase::Recording;
-                        self.started = Instant::now();
+                        self.live.phase = LivePhase::Recording;
+                        self.live.started = Instant::now();
                     } else {
                         let why = format!("microphone error: {}", r.stderr_text());
                         self.fail_start(why);
                     }
                 } else if r.bytes() > recorder::READY_BYTES {
-                    self.st.phase = Phase::Recording;
-                    self.started = Instant::now();
-                    self.paused_at = None;
-                    self.paused_total = Duration::ZERO;
-                    self.audio_detect = false;
-                    self.st.mic_warn = false;
-                } else if self.started.elapsed() >= recorder::MIC_FAIL {
+                    self.live.phase = LivePhase::Recording;
+                    self.live.started = Instant::now();
+                    self.live.paused_at = None;
+                    self.live.paused_total = Duration::ZERO;
+                    self.live.audio_detect = false;
+                } else if self.live.started.elapsed() >= recorder::MIC_FAIL {
                     self.fail_start("microphone did not start (no audio captured within 10s)".into());
                 }
             }
-            Phase::Recording => {
+            LivePhase::Recording => {
                 let (exited, paused) = match &mut self.recorder {
                     Some(r) => (r.exited(), r.paused),
-                    None => return self.fail_cycle("recorder stopped unexpectedly".into(), false),
+                    None => return self.fail_live("recorder stopped unexpectedly".into(), false),
                 };
-                let elapsed = self.rec_elapsed();
+                let elapsed = self.live_elapsed();
                 let mut peak = 0;
                 if !paused && !exited {
-                    if let Some(info) = recorder::wav_info(std::path::Path::new(&self.wav)) {
-                        peak = recorder::sample_peak(std::path::Path::new(&self.wav), &info);
+                    if let Some(info) = recorder::wav_info(std::path::Path::new(&self.live.wav)) {
+                        peak = recorder::sample_peak(std::path::Path::new(&self.live.wav), &info);
                     }
                 }
-                self.st.peak = peak;
-                self.levels.push_back(level_from_peak(peak));
-                while self.levels.len() > METER_BARS {
-                    self.levels.pop_front();
+                self.live.peak = peak;
+                self.live.levels.push_back(level_from_peak(peak));
+                while self.live.levels.len() > METER_BARS {
+                    self.live.levels.pop_front();
                 }
                 if peak > recorder::AUDIO_PEAK_THRESHOLD {
-                    self.audio_detect = true;
+                    self.live.audio_detect = true;
                 }
-                self.st.audio_detect = self.audio_detect;
                 if exited {
-                    self.st.peak = 0;
+                    self.live.peak = 0;
                     return self.fail_start("recorder stopped unexpectedly - is another app using the microphone?".into());
                 }
-                if !self.audio_detect && elapsed >= recorder::MIC_FAIL {
+                if !self.live.audio_detect && elapsed >= recorder::MIC_FAIL {
                     let why = "no audio captured in the first 10s - check your microphone and try again".to_string();
                     if let Some(r) = &mut self.recorder {
                         r.cancel();
                     }
                     self.recorder = None;
-                    self.wav.clear();
-                    self.levels.clear();
-                    return self.fail_cycle(why, false);
+                    self.live.wav.clear();
+                    self.live.levels.clear();
+                    return self.fail_live(why, false);
                 }
             }
             _ => {}
@@ -630,43 +891,44 @@ impl Actor {
     }
 
     fn pause(&mut self) {
-        if self.st.phase != Phase::Recording {
+        if self.live.phase != LivePhase::Recording {
             return;
         }
         let Some(r) = &mut self.recorder else { return };
-        if self.st.paused {
+        if self.live.paused {
             if r.resume() {
-                if let Some(at) = self.paused_at.take() {
-                    self.paused_total += at.elapsed();
+                if let Some(at) = self.live.paused_at.take() {
+                    self.live.paused_total += at.elapsed();
                 }
-                self.st.paused = false;
+                self.live.paused = false;
             }
         } else if r.pause() {
-            self.paused_at = Some(Instant::now());
-            self.st.paused = true;
-            self.st.peak = 0;
-            self.levels.push_back(0);
-            while self.levels.len() > METER_BARS {
-                self.levels.pop_front();
+            self.live.paused_at = Some(Instant::now());
+            self.live.paused = true;
+            self.live.peak = 0;
+            self.live.levels.push_back(0);
+            while self.live.levels.len() > METER_BARS {
+                self.live.levels.pop_front();
             }
         }
     }
 
     fn stop(&mut self) {
-        if self.st.phase == Phase::Starting {
+        if self.live.phase == LivePhase::Starting {
             // No audio has arrived yet: stopping cancels cleanly instead of producing an empty file.
             self.cancel();
             return;
         }
-        if self.st.phase != Phase::Recording {
+        if self.live.phase != LivePhase::Recording {
             return;
         }
-        let elapsed_ms = self.rec_elapsed().as_millis() as i64;
-        self.st.phase = Phase::Stopping;
-        self.st.paused = false;
-        self.st.peak = 0;
+        let elapsed_ms = self.live_elapsed().as_millis() as i64;
+        self.live.phase = LivePhase::Stopping;
+        self.live.paused = false;
+        self.live.peak = 0;
         self.publish();
-        let wav = self.wav.clone();
+        let wav = self.live.wav.clone();
+        let model = self.live.model.clone();
         if let Some(r) = &mut self.recorder {
             r.stop();
         }
@@ -674,8 +936,8 @@ impl Actor {
         let ok = std::fs::metadata(&wav).is_ok_and(|m| m.len() >= 1000);
         if !ok {
             let _ = std::fs::remove_file(&wav);
-            self.wav.clear();
-            return self.fail_cycle("no audio captured (is the mic busy?)".into(), false);
+            self.live = Live::default();
+            return self.fail_live("no audio captured (is the mic busy?)".into(), false);
         }
         let info = recorder::wav_info(std::path::Path::new(&wav));
         let mut audio_ms = info.as_ref().map_or(0, |i| i.duration_ms());
@@ -685,35 +947,48 @@ impl Actor {
         let audio = match std::fs::read(&wav) {
             Ok(a) => a,
             Err(e) => {
-                self.wav.clear();
-                return self.fail_cycle(format!("could not read recording: {e}"), false);
+                self.live = Live::default();
+                return self.fail_live(format!("could not read recording: {e}"), false);
             }
         };
-        let rec_id = self.store.as_ref().map(|s| s.create_recording(audio_ms, &self.model, &wav, &audio)).unwrap_or(0);
-        self.st.audio_ms = audio_ms;
-        self.st.rec_id = rec_id;
-        self.st.text.clear();
-        self.st.error.clear();
-        self.st.empty = false;
-        self.st.copied = false;
-        self.st.actual_ms = 0;
-        self.st.phase = Phase::Transcribing;
-        self.transcribe_started = Some(Instant::now());
-        self.started = Instant::now();
-        self.paused_at = None;
-        self.paused_total = Duration::ZERO;
-        self.levels.clear();
-        if let Some(s) = &self.store {
-            let (est, fit) = s.predict(audio_ms, &self.model);
-            self.st.est_ms = est;
-            self.st.est_ok = fit.ok && est > 0;
-            self.st.est_desc = fit.describe();
-            self.fit = fit;
+        let rec_id = self.store.as_ref().map(|s| s.create_recording(audio_ms, &model, &wav, &audio)).unwrap_or(0);
+        self.live = Live::default();
+        // The saved recording waits behind any job already being transcribed. If the line is
+        // empty it starts immediately.
+        self.queue.push_back(Queued { rec_id, wav, model, audio_ms });
+        if self.job.is_none() {
+            self.start_next_job();
         }
-        self.spawn_transcribe(wav, self.model.clone(), audio_ms, rec_id);
     }
 
-    fn spawn_transcribe(&self, wav: String, model: String, _audio_ms: i64, rec_id: i64) {
+    /// Pop the oldest queued recording and send it to LiteLLM. Only called when no other
+    /// transcription job is active, which keeps clipboard writes strictly in submission order.
+    fn start_next_job(&mut self) {
+        if self.job.is_some() {
+            return;
+        }
+        let Some(q) = self.queue.pop_front() else { return };
+        let (est_ms, est_ok, est_desc) = match &self.store {
+            Some(s) => {
+                let (est, fit) = s.predict(q.audio_ms, &q.model);
+                (est, fit.ok && est > 0, fit.describe())
+            }
+            None => (0, false, String::new()),
+        };
+        self.job = Some(Job {
+            rec_id: q.rec_id,
+            wav: q.wav.clone(),
+            model: q.model.clone(),
+            audio_ms: q.audio_ms,
+            started: Instant::now(),
+            est_ms,
+            est_ok,
+            est_desc,
+        });
+        self.spawn_transcribe(q.wav, q.model, q.rec_id);
+    }
+
+    fn spawn_transcribe(&self, wav: String, model: String, rec_id: i64) {
         let settings = self.settings.clone();
         let tx = self.tx.clone();
         let _ = std::thread::Builder::new().name("speech-http".into()).spawn(move || {
@@ -729,6 +1004,7 @@ impl Actor {
     }
 
     fn transcribed(&mut self, rec_id: i64, wav: String, text: String, error: Option<String>, ms: i64) {
+        let Some(job) = self.job.take() else { return };
         let empty = error.is_none() && text.is_empty();
         if let Some(s) = &self.store {
             match &error {
@@ -743,29 +1019,28 @@ impl Actor {
                 copied = clipboard::write(self.owner, &Clip::Text(text.clone()));
             }
             let _ = std::fs::remove_file(&wav);
-            if self.wav == wav {
-                self.wav.clear();
-            }
         }
-        self.st.phase = Phase::Result;
-        self.st.paused = false;
-        self.st.peak = 0;
-        self.st.levels.clear();
-        self.st.text = text;
-        self.st.error = error.unwrap_or_default();
-        self.st.empty = empty;
-        self.st.copied = copied;
-        self.st.actual_ms = ms;
-        self.st.rec_id = rec_id;
-        self.st.retryable = !self.st.error.is_empty() || self.st.empty;
-        self.st.retryable &= !self.wav.is_empty() && std::fs::metadata(&self.wav).is_ok_and(|m| m.len() >= 1000);
+        let retryable = (error.is_some() || empty) && std::fs::metadata(&wav).is_ok_and(|m| m.len() >= 1000);
+        self.last = Some(Done {
+            rec_id,
+            audio_ms: job.audio_ms,
+            text: text.clone(),
+            error: error.clone().unwrap_or_default(),
+            empty,
+            copied,
+            retryable,
+            actual_ms: ms,
+            model: job.model.clone(),
+        });
+        self.finished = self.finished.wrapping_add(1);
+        // The clipboard write above is complete before any queued transcription is started.
+        self.post(Event::Done { copied, empty, error: error.unwrap_or_default(), text, queued: self.queue.len() });
+        if !self.queue.is_empty() {
+            self.start_next_job();
+        }
     }
 
     fn retry(&mut self, id: i64) {
-        if self.st.phase.busy() {
-            self.post(Event::Notice("A recording is already in progress".into()));
-            return;
-        }
         let Some(store) = &self.store else {
             return self.retry_failed(id, "History is unavailable");
         };
@@ -786,69 +1061,54 @@ impl Actor {
         if !available(&path) {
             return self.retry_failed(id, "Audio unavailable for this recording");
         }
-        self.levels.clear();
-        self.recorder = None;
-        self.wav = path.clone();
-        self.model = if e.model.trim().is_empty() { self.settings.model.trim().to_string() } else { e.model.trim().to_string() };
-        self.st.phase = Phase::Transcribing;
-        self.st.text.clear();
-        self.st.error.clear();
-        self.st.empty = false;
-        self.st.copied = false;
-        self.st.actual_ms = 0;
-        self.st.audio_ms = e.audio_ms;
-        self.st.rec_id = id;
-        self.st.model = self.model.clone();
-        self.st.device.clear();
-        self.st.device_note.clear();
-        self.st.paused = false;
-        self.st.peak = 0;
-        self.transcribe_started = Some(Instant::now());
-        self.started = Instant::now();
-        let (est, fit) = store.predict(e.audio_ms, &self.model);
-        self.st.est_ms = est;
-        self.st.est_ok = fit.ok && est > 0;
-        self.st.est_desc = fit.describe();
-        self.fit = fit;
-        // A fresh estimate on the next poll.
-        self.publish();
-        self.spawn_transcribe(path, self.model.clone(), e.audio_ms, id);
+        let model = if e.model.trim().is_empty() { self.settings.model.trim().to_string() } else { e.model.trim().to_string() };
+        let busy = self.job.is_some() || self.live.phase.active();
+        self.queue.push_back(Queued { rec_id: id, wav: path, model, audio_ms: e.audio_ms });
+        if busy && self.job.is_some() {
+            self.post(Event::Notice("Retry queued".into()));
+        }
+        if self.job.is_none() {
+            self.start_next_job();
+        }
     }
 
     /// A retry could not even start (no entry, no audio). Show the reason in the small panel
-    /// instead of leaving it looking as if it were still transcribing.
+    /// instead of leaving it looking as if it were still transcribing. If a recording or another
+    /// transcription is active, leave that running and report the reason as a notification.
     fn retry_failed(&mut self, id: i64, why: &str) {
-        self.recorder = None;
-        self.wav.clear();
-        self.st.phase = Phase::Result;
-        self.st.paused = false;
-        self.st.peak = 0;
-        self.st.levels.clear();
-        self.st.text.clear();
-        self.st.error = why.into();
-        self.st.empty = false;
-        self.st.copied = false;
-        self.st.retryable = false;
-        self.st.actual_ms = 0;
-        self.st.rec_id = id;
-        self.post(Event::Notice(why.into()));
+        if self.job.is_some() || self.live.phase.active() {
+            self.post(Event::Notice(why.into()));
+            self.post(Event::Done { copied: false, empty: false, error: why.into(), text: String::new(), queued: self.queue.len() });
+        } else {
+            self.last = Some(Done {
+                rec_id: id,
+                audio_ms: 0,
+                text: String::new(),
+                error: why.into(),
+                empty: false,
+                copied: false,
+                retryable: false,
+                actual_ms: 0,
+                model: self.settings.model.clone(),
+            });
+            self.post(Event::Notice(why.into()));
+        }
     }
 
     fn cancel(&mut self) {
-        if self.st.phase != Phase::Starting && self.st.phase != Phase::Recording {
+        if self.live.phase != LivePhase::Starting && self.live.phase != LivePhase::Recording {
             return;
         }
         if let Some(r) = &mut self.recorder {
             r.cancel();
         }
         self.recorder = None;
-        self.wav.clear();
-        self.reset_cycle();
-        self.st.phase = Phase::Idle;
+        self.live = Live::default();
+        self.last = None;
     }
 
     fn owns_wav(&self, path: &str) -> bool {
-        !path.is_empty() && path == self.wav
+        !path.is_empty() && (path == self.live.wav || self.job.as_ref().is_some_and(|j| j.wav == path) || self.queue.iter().any(|q| q.wav == path))
     }
 }
 
@@ -862,4 +1122,94 @@ pub fn level_from_peak(peak: i32) -> u8 {
     }
     let x = (p.log10() - lo.log10()) / (hi.log10() - lo.log10());
     (1.0 + x * 7.0).floor().clamp(1.0, 8.0) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_jobs_start_one_at_a_time_in_order() {
+        let db = std::env::temp_dir().join(format!("smooth-stt-order-test-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let mut settings = Stt::default();
+        settings.model = "parakeet-tdt".into();
+        settings.db_path = db.to_string_lossy().into_owned();
+        settings.auto_copy = false;
+        let (tx, _rx) = channel();
+        let status = Arc::new(Mutex::new(Status::default()));
+        let mut a = Actor::new(settings, 0, Arc::new(|_| {}), tx, status);
+        let wav = |n: &str| std::env::temp_dir().join(format!("smooth-stt-order-{}-{n}.wav", std::process::id()));
+        let mut ids = vec![];
+        let mut paths = vec![];
+        for n in 0..3 {
+            let p = wav(&format!("{n}"));
+            std::fs::write(&p, vec![0u8; 2048]).unwrap();
+            let path = p.to_string_lossy().into_owned();
+            let id = a.store.as_ref().unwrap().create_recording(1000, "parakeet-tdt", &path, &[0u8; 2048]);
+            ids.push(id);
+            paths.push(path);
+        }
+        let job = |id: i64, path: &str| Job {
+            rec_id: id,
+            wav: path.to_string(),
+            model: "parakeet-tdt".into(),
+            audio_ms: 1000,
+            started: Instant::now(),
+            est_ms: 0,
+            est_ok: false,
+            est_desc: String::new(),
+        };
+        a.job = Some(job(ids[0], &paths[0]));
+        a.queue.push_back(Queued { rec_id: ids[1], wav: paths[1].clone(), model: "parakeet-tdt".into(), audio_ms: 1000 });
+        a.queue.push_back(Queued { rec_id: ids[2], wav: paths[2].clone(), model: "parakeet-tdt".into(), audio_ms: 1000 });
+
+        // While a capture is live the aggregate phase stays on the recorder and the job/queue
+        // remain visible separately.
+        a.live.phase = LivePhase::Recording;
+        a.sync();
+        assert_eq!(a.st.phase, Phase::Recording);
+        assert_eq!(a.st.live.phase, LivePhase::Recording);
+        assert_eq!(a.st.job.as_ref().unwrap().rec_id, ids[0]);
+        assert_eq!(a.st.queue.len(), 2);
+
+        // The first completion happens while a capture is still live: the recorder stays on top,
+        // the next job starts, and the finished text is exposed as a compact last_done strip
+        // instead of a result screen that could replace the recording view.
+        a.transcribed(ids[0], paths[0].clone(), "one".into(), None, 10);
+        let first = a.last.as_ref().unwrap();
+        assert_eq!((first.text.as_str(), first.copied), ("one", false));
+        assert_eq!(a.job.as_ref().unwrap().rec_id, ids[1]);
+        assert_eq!(a.queue.len(), 1);
+        assert_eq!(a.finished, 1);
+        a.sync();
+        assert_eq!(a.st.phase, Phase::Recording);
+        assert_eq!(a.st.live.phase, LivePhase::Recording);
+        assert_eq!(a.st.job.as_ref().unwrap().rec_id, ids[1]);
+        assert_eq!(a.st.last_done.as_ref().unwrap().text, "one");
+        assert_eq!(a.st.text, "");
+
+        a.live.phase = LivePhase::Idle;
+        a.sync();
+        assert_eq!(a.st.phase, Phase::Transcribing);
+        assert_eq!(a.st.last_done.as_ref().unwrap().text, "one");
+        assert_eq!((a.st.text.as_str(), a.st.model.as_str()), ("", "parakeet-tdt"));
+
+        a.transcribed(ids[1], paths[1].clone(), "two".into(), None, 10);
+        assert_eq!(a.last.as_ref().unwrap().text, "two");
+        assert_eq!(a.job.as_ref().unwrap().rec_id, ids[2]);
+        assert_eq!(a.queue.len(), 0);
+        assert_eq!(a.finished, 2);
+
+        a.transcribed(ids[2], paths[2].clone(), "three".into(), None, 10);
+        assert_eq!(a.last.as_ref().unwrap().text, "three");
+        assert!(a.job.is_none());
+        assert!(a.queue.is_empty());
+        assert_eq!(a.finished, 3);
+        a.sync();
+        assert_eq!(a.st.phase, Phase::Result);
+        assert_eq!(a.st.text, "three");
+        assert_eq!(a.st.last_done.as_ref().unwrap().text, "three");
+        let _ = std::fs::remove_file(&db);
+    }
 }

@@ -500,6 +500,9 @@ pub struct State {
     pub stt_devices_error: String,
     /// Friendly name of the default recording device Windows reports, refreshed with the devices.
     pub stt_windows_default: String,
+    /// Extra quick polls after a speech command went idle, so an optimistic state can never leave
+    /// the panel stuck on an old result while the actor is still catching up.
+    pub stt_settle: u8,
     pub stt_notice: String,
     pub stt_chart: Option<(String, Vec<(i64, i64)>, smooth_stt::Fit)>,
     pub stt_editor: Option<TextArea>,
@@ -593,6 +596,7 @@ impl State {
             stt_devices: vec![],
             stt_devices_error: String::new(),
             stt_windows_default: String::new(),
+            stt_settle: 0,
             stt_notice: String::new(),
             stt_chart: None,
             stt_editor: None,

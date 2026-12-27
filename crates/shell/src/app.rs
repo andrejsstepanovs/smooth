@@ -741,17 +741,37 @@ impl App {
     /// Read the engine's latest snapshot. While it is starting, recording or transcribing this
     /// runs every few dozen milliseconds so the timer, meter and progress bar move smoothly.
     fn stt_poll(&mut self) {
-        let before = self.st.stt.phase;
+        let before_busy = self.st.stt.phase.busy() || self.st.stt.job.is_some() || !self.st.stt.queue.is_empty();
+        let before_finished = self.st.stt.finished;
         let now = self.stt_engine.status();
         if now != self.st.stt {
             self.st.stt = now;
             self.dirty |= topic::STT;
         }
-        if self.st.stt.phase.busy() {
+        // Keep polling while a capture, a transcription or a queued recording exists. The queue
+        // is part of busy so a stopped recording never waits unnoticed.
+        let busy = self.st.stt.phase.busy() || self.st.stt.job.is_some() || !self.st.stt.queue.is_empty();
+        if busy {
+            self.st.stt_settle = 0;
             self.after(Tick::Speech, 40);
-        } else if before.busy() && self.st.stt.phase == smooth_stt::Phase::Result {
+        } else if before_busy || self.st.stt_settle > 0 || matches!(self.shown.panel.as_ref().map(|p| &p.what), Some(What::Speech(SpeechView::Mini))) {
+            // A command sent a moment ago may still be in the actor's mailbox (for example a new
+            // recording started exactly when a queued transcription finished). Keep polling briefly
+            // instead of leaving the panel stuck on a stale success screen while a recorder runs.
+            if before_busy || self.st.stt_settle == 0 {
+                self.st.stt_settle = 6;
+            }
+            if self.st.stt_settle > 0 {
+                self.st.stt_settle -= 1;
+                self.after(Tick::Speech, 80);
+            }
+        }
+        // A job can finish while another recording is live and the next one starts immediately,
+        // so the aggregate phase alone is not enough: every completed job bumps `finished`.
+        if self.st.stt.finished != before_finished || (before_busy && !busy && self.st.stt.phase == smooth_stt::Phase::Result) {
             self.stt_after_result();
-        } else {
+        }
+        if !busy {
             // A connection test is still on its way to the proxy.
             let showing = matches!(self.shown.panel.as_ref().map(|p| &p.what), Some(What::Speech(SpeechView::Full)) | Some(What::Settings(Page::Speech)));
             if showing && !self.st.stt.health_checked && !self.st.cfg.stt.proxy_url.trim().is_empty() && !self.st.cfg.stt.api_key.trim().is_empty() {
@@ -1258,6 +1278,26 @@ impl App {
                 self.st.stt_chart = Some((model, points, fit));
             }
             smooth_stt::Event::Notice(n) => self.st.stt_notice = n,
+            smooth_stt::Event::Done { copied, empty, error, text, queued } => {
+                let one_line = |s: &str| -> String {
+                    let t: String = s.replace(['\r', '\n'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
+                    if t.chars().count() > 110 {
+                        format!("{}…", t.chars().take(109).collect::<String>())
+                    } else {
+                        t
+                    }
+                };
+                if !error.is_empty() {
+                    self.say(tr("Transcription failed"), &one_line(&error));
+                } else if empty {
+                    self.say(tr("Nothing transcribed"), tr("The audio is kept so you can retry"));
+                } else if copied {
+                    let title = if queued > 0 { tr("Copied to clipboard · next one queued") } else { tr("Copied to clipboard") };
+                    self.say(title, &one_line(&text));
+                } else {
+                    self.say(tr("Transcript ready"), tr("Copy it from history"));
+                }
+            }
         }
         self.dirty |= topic::STT;
     }

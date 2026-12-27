@@ -6,6 +6,6 @@ pub mod model;
 pub mod recorder;
 pub mod store;
 
-pub use engine::{level_from_peak, Cmd, Engine, Event, Phase, Status};
+pub use engine::{level_from_peak, Cmd, DoneStatus, Engine, Event, JobStatus, LivePhase, LiveStatus, Phase, QueuedStatus, Status};
 pub use model::{fit_points, Fit};
 pub use store::Entry;

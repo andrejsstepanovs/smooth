@@ -181,7 +181,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Quick(q) => quick::size(st, ctx, *q),
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::size(st, ctx, w),
         What::Speech(v) => {
-            let (w, h) = speech::size(*v);
+            let (w, h) = speech::size(st, *v);
             (w.min(ctx.w - 24.0), h.min(ctx.h - 24.0))
         }
         What::Carried(_) => widgets::PREVIEW,

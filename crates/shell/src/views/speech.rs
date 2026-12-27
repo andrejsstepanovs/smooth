@@ -9,7 +9,7 @@ use crate::ui::*;
 use smooth_core::date::Date;
 use smooth_core::i18n::tr;
 use smooth_core::{rect, Rect};
-use smooth_stt::Phase;
+use smooth_stt::{DoneStatus, JobStatus, LivePhase, Phase, QueuedStatus};
 use std::rc::Rc;
 
 const MINI: (f32, f32) = (430.0, 198.0);
@@ -75,31 +75,57 @@ fn mini(ui: &mut Ui) {
     ui.text(title, top, 14.0, 600, col);
     a.cut_top(4.0);
 
-    match s.phase {
-        Phase::Starting => {
-            ui.para(tr("Waiting for the microphone to start capturing. The timer begins when audio arrives."), rect(a.x, a.y, a.w, 36.0), 12.5, c.dim);
-            if !s.device.is_empty() || !s.device_note.is_empty() {
-                let d = mic_line(&s);
-                ui.text(&d, a.cut_top(20.0), 11.5, 400, if s.device_note.is_empty() { c.faint } else { c.warn });
-            }
-            a = ui.p.area().inset(18.0, 14.0);
-            let btn = rect(a.right() - 96.0, a.bottom() - 34.0, 96.0, 32.0);
-            ui.button(btn, None, tr("Cancel"), Kind::Normal, Act::SpeechCancel);
-            spinning(ui, rect(a.x, a.bottom() - 30.0, 24.0, 24.0), s.elapsed_ms, c.warn);
-        }
-        Phase::Recording => recording(ui, a, &s),
-        Phase::Stopping => {
-            ui.text(tr("Closing the audio file..."), rect(a.x, a.y + 24.0, a.w, 22.0), 14.0, 600, c.accent);
-            progress(ui, rect(a.x, a.y + 62.0, a.w, 8.0), 0.5, c.accent);
-        }
-        Phase::Transcribing => transcribing(ui, a, &s),
-        Phase::Result => result(ui, a, &s),
-        Phase::Idle => {
-            ui.para(tr("Click the microphone on the bar to start recording. Right-click it for history and options."), rect(a.x, a.y + 12.0, a.w, 60.0), 13.0, c.dim);
-            let r = rect(a.x, a.bottom() - 34.0, 140.0, 32.0);
-            ui.button(r, Some(g::MIC), tr("Record"), Kind::Primary, Act::Mic);
-        }
+    match s.live.phase {
+        LivePhase::Starting => starting(ui, a, &s),
+        LivePhase::Recording => recording(ui, a, &s),
+        LivePhase::Stopping => stopping(ui, a, &s),
+        LivePhase::Idle => match s.phase {
+            Phase::Transcribing => transcribing(ui, a, &s),
+            Phase::Result => result(ui, a, &s),
+            _ => idle(ui, a),
+        },
     }
+}
+
+fn starting(ui: &mut Ui, mut a: Rect, s: &smooth_stt::Status) {
+    let c = ui.c;
+    let full = a;
+    ui.para(tr("Waiting for the microphone to start capturing. The timer begins when audio arrives."), rect(a.x, a.y, a.w, 36.0), 12.5, c.dim);
+    a.cut_top(40.0);
+    if !s.device.is_empty() || !s.device_note.is_empty() {
+        let d = mic_line(s);
+        ui.text(&d, a.cut_top(20.0), 11.5, 400, if s.device_note.is_empty() { c.faint } else { c.warn });
+    }
+    if let Some(job) = &s.job {
+        a.cut_top(4.0);
+        background(ui, &mut a, job, &s.queue);
+    } else if let Some(done) = &s.last_done {
+        a.cut_top(4.0);
+        background_done(ui, &mut a, done);
+    }
+    let btn = rect(full.right() - 96.0, full.bottom() - 34.0, 96.0, 32.0);
+    ui.button(btn, None, tr("Cancel"), Kind::Normal, Act::SpeechCancel);
+    spinning(ui, rect(full.x, full.bottom() - 30.0, 24.0, 24.0), s.live.elapsed_ms, c.warn);
+}
+
+fn stopping(ui: &mut Ui, mut a: Rect, s: &smooth_stt::Status) {
+    let c = ui.c;
+    ui.text(tr("Closing the audio file..."), rect(a.x, a.y + 24.0, a.w, 22.0), 14.0, 600, c.accent);
+    progress(ui, rect(a.x, a.y + 62.0, a.w, 8.0), 0.5, c.accent);
+    if let Some(job) = &s.job {
+        a.cut_top(92.0);
+        background(ui, &mut a, job, &s.queue);
+    } else if let Some(done) = &s.last_done {
+        a.cut_top(92.0);
+        background_done(ui, &mut a, done);
+    }
+}
+
+fn idle(ui: &mut Ui, a: Rect) {
+    let c = ui.c;
+    ui.para(tr("Click the microphone on the bar to start recording. Right-click it for history and options."), rect(a.x, a.y + 12.0, a.w, 60.0), 13.0, c.dim);
+    let r = rect(a.x, a.bottom() - 34.0, 140.0, 32.0);
+    ui.button(r, Some(g::MIC), tr("Record"), Kind::Primary, Act::Mic);
 }
 
 fn mic_line(s: &smooth_stt::Status) -> String {
@@ -153,6 +179,13 @@ fn recording(ui: &mut Ui, mut a: Rect, s: &smooth_stt::Status) {
     a.cut_top(4.0);
 
     let mut buttons = a.cut_bottom(34.0);
+    if let Some(job) = &s.job {
+        a.cut_top(4.0);
+        background(ui, &mut a, job, &s.queue);
+    } else if let Some(done) = &s.last_done {
+        a.cut_top(4.0);
+        background_done(ui, &mut a, done);
+    }
     let pause = rect(buttons.x, buttons.y, 118.0, 34.0);
     ui.button(pause, Some(if s.paused { g::PLAY } else { g::PAUSE }), if s.paused { tr("Resume") } else { tr("Pause") }, Kind::Normal, Act::SpeechPause);
     let stop = rect(pause.right() + 10.0, buttons.y, 150.0, 34.0);
@@ -160,34 +193,99 @@ fn recording(ui: &mut Ui, mut a: Rect, s: &smooth_stt::Status) {
     buttons.cut_left(20.0);
 }
 
-fn transcribing(ui: &mut Ui, mut a: Rect, s: &smooth_stt::Status) {
-    let c = ui.c;
-    let mut head = a.cut_top(44.0);
-    ui.text(&clock(s.elapsed_ms), head.cut_left(134.0), 34.0, 600, c.accent);
-    head.cut_left(8.0);
-    ui.text(tr("Please wait..."), rect(head.x, head.y + 12.0, 160.0, 20.0), 12.0, 400, c.dim);
-    a.cut_top(10.0);
-
-    // The progress bar is driven by the learned timing model. Without history it still moves,
-    // but says honestly that there is no estimate yet.
-    let pct;
+/// Progress percentage and estimated-time detail for one transcription job.
+fn job_percent(elapsed_ms: u64, est_ok: bool, est_ms: i64, est_desc: &str) -> (f32, String) {
     let mut detail;
-    if s.est_ok && s.est_ms > 0 {
-        pct = (s.elapsed_ms as f32 / s.est_ms as f32).clamp(0.02, 0.99);
-        detail = format!("{} {}  |  {}", tr("estimated"), secs(s.est_ms), s.est_desc);
-        if s.elapsed_ms > s.est_ms as u64 + 1500 {
+    let pct;
+    if est_ok && est_ms > 0 {
+        pct = (elapsed_ms as f32 / est_ms as f32).clamp(0.02, 0.99);
+        detail = format!("{} {}  |  {}", tr("estimated"), secs(est_ms), est_desc);
+        if elapsed_ms > est_ms as u64 + 1500 {
             detail = format!("{}  |  {}", detail, tr("taking longer than estimated"));
         }
     } else {
-        pct = 0.08 + ((s.elapsed_ms % 1600) as f32 / 1600.0) * 0.30;
+        pct = 0.08 + ((elapsed_ms % 1600) as f32 / 1600.0) * 0.30;
         detail = tr("estimating from history (none yet)").into();
     }
+    (pct, detail)
+}
+
+/// Compact strip shown when an earlier transcription completed while the new recording is still
+/// running: it pops at the bottom of the recorder without replacing or covering the live controls.
+fn background_done(ui: &mut Ui, a: &mut Rect, done: &DoneStatus) {
+    let c = ui.c;
+    let r = a.cut_top(46.0);
+    let (col, title) = if !done.error.is_empty() {
+        (c.warn, tr("Previous transcription failed"))
+    } else if done.empty {
+        (c.warn, tr("Previous: nothing transcribed"))
+    } else if done.copied {
+        (c.good, tr("Copied to clipboard"))
+    } else {
+        (c.warn, tr("Transcript ready in history"))
+    };
+    ui.p.fill(r, 10.0, col.alpha(0.10));
+    let icon = if done.error.is_empty() && !done.empty && done.copied { g::CHECK } else { g::MIC };
+    ui.p.icon(icon, rect(r.x + 8.0, r.y + 6.0, 16.0, 16.0), 12.0, col);
+    ui.text(title, rect(r.x + 30.0, r.y + 5.0, r.w - 36.0, 18.0), 11.5, 600, col);
+    let body = if !done.error.is_empty() {
+        done.error.replace(['\r', '\n'], " ")
+    } else if done.empty {
+        String::new()
+    } else {
+        done.text.replace(['\r', '\n'], " ")
+    };
+    if !body.is_empty() {
+        ui.p.clip(rect(r.x + 30.0, r.y + 24.0, r.w - 36.0, 16.0));
+        ui.text(&body, rect(r.x + 30.0, r.y + 24.0, r.w - 36.0, 16.0), 10.5, 400, c.dim);
+        ui.p.unclip();
+    }
+}
+
+/// Compact strip shown under a live recording while an earlier transcription is still running.
+fn background(ui: &mut Ui, a: &mut Rect, job: &JobStatus, queue: &[QueuedStatus]) {
+    let c = ui.c;
+    let r = a.cut_top(46.0);
+    let (pct, detail) = job_percent(job.elapsed_ms, job.est_ok, job.est_ms, &job.est_desc);
+    ui.text(&format!("{} {:.0}%", tr("Transcribing previous"), pct * 100.0), rect(r.x, r.y, r.w - 96.0, 16.0), 11.5, 600, c.accent);
+    if !queue.is_empty() {
+        ui.right(&format!("{} {}", queue.len(), tr("queued")), rect(r.right() - 96.0, r.y, 96.0, 16.0), 11.5, 600, c.warn);
+    }
+    progress(ui, rect(r.x, r.y + 20.0, r.w, 6.0), pct, c.accent);
+    let line = format!("{} {}  |  {}", tr("audio"), secs(job.audio_ms), detail);
+    ui.p.clip(rect(r.x, r.y + 30.0, r.w, 14.0));
+    ui.text(&line, rect(r.x, r.y + 30.0, r.w, 14.0), 10.5, 400, c.faint);
+    ui.p.unclip();
+}
+
+fn transcribing(ui: &mut Ui, mut a: Rect, s: &smooth_stt::Status) {
+    let c = ui.c;
+    let buttons = a.cut_bottom(34.0);
+    a.cut_bottom(4.0);
+    let (elapsed_ms, audio_ms, est_ok, est_ms, est_desc) = match &s.job {
+        Some(j) => (j.elapsed_ms, j.audio_ms, j.est_ok, j.est_ms, j.est_desc.clone()),
+        None => (s.elapsed_ms, s.audio_ms, s.est_ok, s.est_ms, s.est_desc.clone()),
+    };
+    let mut head = a.cut_top(44.0);
+    ui.text(&clock(elapsed_ms), head.cut_left(134.0), 34.0, 600, c.accent);
+    head.cut_left(8.0);
+    ui.text(tr("Please wait..."), rect(head.x, head.y + 12.0, 160.0, 20.0), 12.0, 400, c.dim);
+    a.cut_top(6.0);
+
+    // The progress bar is driven by the learned timing model. Without history it still moves,
+    // but says honestly that there is no estimate yet.
+    let (pct, detail) = job_percent(elapsed_ms, est_ok, est_ms, &est_desc);
     progress(ui, rect(a.x, a.y, a.w, 10.0), pct, c.accent);
     a.cut_top(16.0);
     let line = format!("{:.0}%  |  {}", pct * 100.0, detail);
     ui.out.marquee = Some((a.cut_top(20.0), line, Ui::style(11.5, 400, c.dim, smooth_compose::Align::Left)));
-    a.cut_top(4.0);
-    ui.text(&format!("{} {}", tr("audio"), secs(s.audio_ms)), a.cut_top(18.0), 11.5, 400, c.faint);
+    a.cut_top(2.0);
+    let mut status = format!("{} {}", tr("audio"), secs(audio_ms));
+    if !s.queue.is_empty() {
+        status += &format!("  |  {} {}", s.queue.len(), tr("queued"));
+    }
+    ui.text(&status, a.cut_top(18.0), 11.5, 400, if s.queue.is_empty() { c.faint } else { c.warn });
+    ui.button(rect(buttons.x, buttons.y, 170.0, 34.0), Some(g::MIC), tr("New recording"), Kind::Primary, Act::Mic);
 }
 
 fn result(ui: &mut Ui, mut a: Rect, s: &smooth_stt::Status) {
@@ -234,9 +332,19 @@ fn result(ui: &mut Ui, mut a: Rect, s: &smooth_stt::Status) {
 // ---------------------------------------------------------------------------------------------
 // The full window: history, failures, timing and options.
 
-pub fn size(view: SpeechView) -> (f32, f32) {
+pub fn size(st: &State, view: SpeechView) -> (f32, f32) {
     match view {
-        SpeechView::Mini => MINI,
+        SpeechView::Mini => {
+            let s = &st.stt;
+            // Extra height only while a second job is visible together with the recorder or the
+            // transcribing screen gains the "New recording" button.
+            let extra = match s.live.phase {
+                LivePhase::Starting | LivePhase::Recording | LivePhase::Stopping if s.job.is_some() || s.last_done.is_some() => 52.0,
+                LivePhase::Idle if s.job.is_some() => 46.0,
+                _ => 0.0,
+            };
+            (MINI.0, MINI.1 + extra)
+        }
         SpeechView::Full => FULL,
     }
 }
